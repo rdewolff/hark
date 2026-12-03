@@ -22,7 +22,7 @@ Everything in §3 "In v1" is built. What has been verified, and how:
 | Prompts                                                                  | Eval cases and runner in `evals/` (dry run passes offline).                                                                                                                                                                                                                             |
 | GPT-Live session                                                         | A call from the web app created a real `gpt-live-1.1` session with the configuration in §5, ran for 27 s, and closed with OpenAI's `session.closed` confirmation.                                                                                                                       |
 
-Since 0.2.0 the gateway also runs inside the desktop app; what that changed in the gateway (trusted requests, admin routes, the vault, the lock, locating T3 Code, renewal) and how it was verified is in [SPEC-DESKTOP.md §0](SPEC-DESKTOP.md#0-status).
+Since 0.2.0 the gateway also runs inside the desktop app; what that changed in the gateway (trusted requests, admin routes, the vault, the lock, locating T3 Code, renewal) and how it was verified is in [SPEC-DESKTOP.md §0](SPEC-DESKTOP.md#0-status-v020).
 
 Not yet verified: tool calls and spoken announcements inside a real GPT-Live session (open questions 1–5 in §12), the eval runs against the model, and the mobile app running on a device.
 

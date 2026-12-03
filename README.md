@@ -25,7 +25,7 @@
 Ask what's running, start work in a project, steer or stop a thread, answer a thread's question. Hark hands every request to T3 Code's own tools and tells you, out loud, when threads finish, even ones that finished while you weren't on a call.
 
 > [!NOTE]
-> **Hark is early.** It has run against a real T3 Code server and a real GPT-Live call, and every part is tested against fakes of both. The mobile apps build for iOS and Android but aren't in the stores; you build them yourself. [SPEC.md §0](SPEC.md#0-status-v010) and [SPEC-DESKTOP.md §0](SPEC-DESKTOP.md#0-status) list exactly what has been verified.
+> **Hark is early.** It has run against a real T3 Code server and a real GPT-Live call, and every part is tested against fakes of both. The mobile apps build for iOS and Android but aren't in the stores; you build them yourself. [SPEC.md §0](SPEC.md#0-status-v010) and [SPEC-DESKTOP.md §0](SPEC-DESKTOP.md#0-status-v020) list exactly what has been verified.
 
 Hark is an independent project. It is not affiliated with or endorsed by T3 Tools, and "T3 Code" is their trademark.
 
@@ -40,7 +40,7 @@ Download, open, talk. The Hark app for macOS and Windows runs everything itself;
 Closing the window keeps Hark in the menu bar (system tray on Windows), and a call keeps going. Pair a phone from the app: it shows a QR code, and can turn on [Tailscale](https://tailscale.com) Serve for the phone's HTTPS address with one click.
 
 > [!NOTE]
-> The app is new in 0.2. Signed downloads appear on the releases page once its signing identities are set up ([SPEC-DESKTOP.md §16](SPEC-DESKTOP.md#16-open-questions-for-the-owner)). Until then, build it from a checkout: `pnpm install && pnpm build:desktop && pnpm --filter @hark/desktop run dist` writes an unsigned app to `apps/desktop/release`. T3 Code running inside WSL is supported but untested; there, setup may ask for a pasted sign-in code. [SPEC-DESKTOP.md §0](SPEC-DESKTOP.md#0-status) lists what has been verified.
+> The app is new in 0.2. Signed downloads appear on the releases page once its signing identities are set up ([SPEC-DESKTOP.md §16](SPEC-DESKTOP.md#16-open-questions-for-the-owner)). Until then, build it from a checkout: `pnpm install && pnpm build:desktop && pnpm --filter @hark/desktop run dist` writes an unsigned app to `apps/desktop/release`. T3 Code running inside WSL is supported but untested; there, setup may ask for a pasted sign-in code. [SPEC-DESKTOP.md §0](SPEC-DESKTOP.md#0-status-v020) lists what has been verified.
 
 If you already use `hark serve`, the app offers to take over your setup on first run: your paired phones, phone address and history carry over, and the OpenAI key and T3 Code sign-in move into the system keychain. The app replaces a running `hark serve` (it shows the exact command first); only one can run.
 
