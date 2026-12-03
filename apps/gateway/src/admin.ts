@@ -5,6 +5,7 @@ import QRCode from "qrcode";
 
 import { createPairingCode, revokeDevice } from "./devices.ts";
 import { type Gateway, GatewayError } from "./gateway.ts";
+import { disableServe, enableServe, type RemoteDeps, remoteStatus } from "./remote.ts";
 import type { Env } from "./server.ts";
 import { type AccessLevel, revokeToken } from "./t3.ts";
 import { selectTarget, versionSupported } from "./t3-locate.ts";
@@ -164,6 +165,45 @@ async function checkOpenAIKey(deps: AdminDeps, key: string): Promise<void> {
   );
 }
 
+/**
+ * Merges a patch into config.json, keeping the keys it does not touch, validates the result,
+ * writes it, hands it to the gateway, and listens again when `listen` changed.
+ */
+export async function applyConfigPatch(
+  deps: AdminDeps,
+  patch: Record<string, unknown>,
+): Promise<Config> {
+  const { gateway } = deps;
+  let raw: Record<string, unknown>;
+  try {
+    raw = readConfigFile(gateway.home);
+  } catch (error) {
+    if (error instanceof InvalidFileError)
+      throw new GatewayError("bad_request", error.message, 400);
+    throw error;
+  }
+  const merged: Record<string, unknown> = { ...raw };
+  for (const [key, value] of Object.entries(patch)) {
+    const before = raw[key];
+    merged[key] =
+      key === "limits" && value && typeof value === "object" && before && typeof before === "object"
+        ? { ...before, ...value }
+        : value;
+  }
+  let next: Config;
+  try {
+    next = parseConfig(merged, configPath(gateway.home));
+    parseListen(next.listen);
+  } catch (error) {
+    throw new GatewayError("bad_request", (error as Error).message, 400);
+  }
+  writeFileAtomic(configPath(gateway.home), `${JSON.stringify(merged, null, 2)}\n`);
+  const listenChanged = next.listen !== gateway.config.listen;
+  gateway.setConfig(next);
+  if (listenChanged) await deps.relisten(next.listen);
+  return next;
+}
+
 export function adminRoutes(deps: AdminDeps): Hono<Env> {
   const { gateway } = deps;
   const admin = new Hono<Env>();
@@ -254,38 +294,31 @@ export function adminRoutes(deps: AdminDeps): Hono<Env> {
     for (const key of Object.keys(patch))
       if (!EDITABLE.has(key))
         throw new GatewayError("bad_request", `${key} is not editable here.`, 400);
-    let raw: Record<string, unknown>;
-    try {
-      raw = readConfigFile(gateway.home);
-    } catch (error) {
-      if (error instanceof InvalidFileError)
-        throw new GatewayError("bad_request", error.message, 400);
-      throw error;
-    }
-    const merged: Record<string, unknown> = { ...raw };
-    for (const [key, value] of Object.entries(patch)) {
-      const before = raw[key];
-      merged[key] =
-        key === "limits" &&
-        value &&
-        typeof value === "object" &&
-        before &&
-        typeof before === "object"
-          ? { ...before, ...value }
-          : value;
-    }
-    let next: Config;
-    try {
-      next = parseConfig(merged, configPath(gateway.home));
-      parseListen(next.listen);
-    } catch (error) {
-      throw new GatewayError("bad_request", (error as Error).message, 400);
-    }
-    writeFileAtomic(configPath(gateway.home), `${JSON.stringify(merged, null, 2)}\n`);
-    const listenChanged = next.listen !== gateway.config.listen;
-    gateway.setConfig(next);
-    if (listenChanged) await deps.relisten(next.listen);
-    return c.json(adminConfig(next));
+    return c.json(adminConfig(await applyConfigPatch(deps, patch)));
+  });
+
+  const remoteDeps = (): RemoteDeps => ({
+    publicUrl: gateway.config.publicUrl,
+    listen: deps.listen().address,
+    env: deps.env,
+    platform: gateway.options.platform ?? process.platform,
+    run: gateway.run,
+    instance: gateway.instance,
+    ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
+  });
+
+  admin.get("/remote", async (c) => c.json(await remoteStatus(remoteDeps())));
+
+  admin.post("/remote/tailscale", async (c) => {
+    const url = await enableServe(remoteDeps());
+    await applyConfigPatch(deps, { publicUrl: url });
+    return c.json(await remoteStatus(remoteDeps()));
+  });
+
+  admin.delete("/remote/tailscale", async (c) => {
+    const url = await disableServe(remoteDeps());
+    if (url && gateway.config.publicUrl === url) await applyConfigPatch(deps, { publicUrl: null });
+    return c.json(await remoteStatus(remoteDeps()));
   });
 
   admin.post("/listen/retry", async (c) => c.json(await deps.relisten(gateway.config.listen)));

@@ -116,6 +116,8 @@ export async function prepareHome(options: HomeOptions): Promise<PreparedHome> {
     HARK_HOME: home,
     T3CODE_HOME: t3Home,
     HARK_E2E: "1",
+    // Never this machine's Tailscale: its state is only read in person.
+    HARK_TAILSCALE: "none",
     HOME: dir,
     USERPROFILE: dir,
     PATH: process.env.PATH ?? "",
