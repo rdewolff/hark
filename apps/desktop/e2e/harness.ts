@@ -37,9 +37,11 @@ export async function freePort(): Promise<number> {
 export interface HomeOptions {
   openai: FakeOpenAI;
   t3: FakeT3;
-  /** Store the key and the T3 sign-in in credentials.json (the store without a sealer). */
+  /** Store the T3 sign-in and the key in the vault (sealed with the tests' fake sealer). */
   signedIn?: boolean;
   openaiKey?: boolean;
+  /** The command line's own copy of both secrets, in credentials.json. */
+  cliCopy?: boolean;
   setupCompleted?: boolean;
   /** Extra config.json keys. */
   config?: Record<string, unknown>;
@@ -72,17 +74,34 @@ export async function prepareHome(options: HomeOptions): Promise<PreparedHome> {
       2,
     ),
   );
-  const credentials: Record<string, unknown> = { devices: [], pairing: [] };
-  if (options.openaiKey ?? true) credentials.openaiApiKey = "sk-test";
-  if (options.signedIn ?? true)
-    credentials.t3 = {
-      origin: options.t3.origin,
-      accessToken: TOKEN,
-      expiresAt: new Date(Date.now() + 25 * 86_400_000).toISOString(),
-      clientId: "e2e",
-      access: "auto",
-    };
-  writeFileSync(join(home, "credentials.json"), JSON.stringify(credentials, null, 2));
+  const grant = {
+    origin: options.t3.origin,
+    accessToken: TOKEN,
+    expiresAt: new Date(Date.now() + 25 * 86_400_000).toISOString(),
+    clientId: "e2e",
+    access: "auto",
+  };
+  const seal = (plain: string) => `sealed:${Buffer.from(plain).toString("base64")}`;
+  writeFileSync(
+    join(home, "vault.json"),
+    JSON.stringify({
+      version: 1,
+      openaiApiKey: (options.openaiKey ?? true) ? seal("sk-test") : null,
+      t3: (options.signedIn ?? true) ? { ...grant, accessToken: seal(grant.accessToken) } : null,
+    }),
+  );
+  writeFileSync(
+    join(home, "credentials.json"),
+    JSON.stringify(
+      {
+        devices: [],
+        pairing: [],
+        ...(options.cliCopy ? { openaiApiKey: "sk-test", t3: grant } : {}),
+      },
+      null,
+      2,
+    ),
+  );
   if (options.setupCompleted ?? true)
     writeFileSync(
       join(home, "desktop.json"),

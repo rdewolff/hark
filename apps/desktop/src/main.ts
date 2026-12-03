@@ -16,7 +16,7 @@ import { logFileSink } from "./logfile.ts";
 import { applyPatch, PrefsStore } from "./prefs.ts";
 import { handleScheme, registerScheme } from "./protocol.ts";
 import { ORIGIN } from "./request.ts";
-import { safeStorageSealer } from "./sealer.ts";
+import { fakeSealer, safeStorageSealer } from "./sealer.ts";
 import { runSelfTest } from "./selftest.ts";
 import { createWindow, lockDownSession, openOutside, showWindow } from "./window.ts";
 
@@ -93,8 +93,9 @@ async function start(): Promise<void> {
   if (selfTest || e2e) app.dock?.hide();
 
   const prefs = new PrefsStore(home);
-  // Development runs, the self-test and the end-to-end tests never touch the keychain.
-  const sealer = app.isPackaged && !selfTest ? safeStorageSealer() : undefined;
+  // Development runs, the self-test and the end-to-end tests never touch the keychain; the tests
+  // use a fake sealer so the vault's paths still run.
+  const sealer = e2e ? fakeSealer : app.isPackaged && !selfTest ? safeStorageSealer() : undefined;
   const webRoot = join(app.getAppPath(), "dist", "web");
   const boot = new Boot({
     home,

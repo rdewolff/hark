@@ -19,3 +19,13 @@ export function safeStorageSealer(): Sealer | undefined {
     },
   };
 }
+
+/**
+ * The end-to-end tests' sealer: reversible text, so the vault's code paths run with no keychain.
+ * Used only when HARK_E2E=1 in an unpackaged app.
+ */
+export const fakeSealer: Sealer = {
+  seal: (plain) => `sealed:${Buffer.from(plain).toString("base64")}`,
+  open: (sealed) =>
+    sealed.startsWith("sealed:") ? Buffer.from(sealed.slice(7), "base64").toString() : null,
+};

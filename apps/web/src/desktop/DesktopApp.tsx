@@ -1,9 +1,12 @@
 import type { AdminStatus, BootState, DesktopBridge, DesktopPrefs, DesktopView } from "@hark/core";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { Workspace } from "../App";
 import { Logo } from "../components/Logo";
 import { BlockedScreen } from "./BlockedScreen";
+import { PairPhone } from "./PairPhone";
+import { Settings, Sheet } from "./Settings";
+import { Setup } from "./Setup";
 import { useAdmin } from "./useAdmin";
 
 /** Whether setup must be shown: until it was completed once, then only for a lost requirement. */
@@ -47,14 +50,25 @@ function Running({
   onBlocked: (state: BootState) => void;
 }) {
   const [prefs, setPrefs] = useState<DesktopPrefs | null>(null);
-  const [, setView] = useState<DesktopView>("main");
-  const [waiting, setWaiting] = useState(false);
-  const admin = useAdmin(waiting);
+  const [view, setView] = useState<DesktopView>("main");
+  const [setupWaiting, setSetupWaiting] = useState(false);
+  const [minutes, setMinutes] = useState<number | null>(null);
+  const status0 = useRef<AdminStatus | null>(null);
+  const chipWaiting = chipFor(status0.current) === "not_running";
+  const admin = useAdmin(setupWaiting || chipWaiting);
+  status0.current = admin.status;
 
   useEffect(() => {
     void bridge.prefs.get().then(setPrefs);
   }, [bridge]);
   useEffect(() => bridge.ui.onNavigate(setView), [bridge]);
+  useEffect(() => {
+    if (view !== "settings") return;
+    void admin.api.state().then(
+      (state) => setMinutes(state.minutesToday),
+      () => setMinutes(null),
+    );
+  }, [view, admin.api]);
 
   // The gateway went away (it crashed and could not restart): show why.
   useEffect(() => {
@@ -62,37 +76,43 @@ function Running({
     void bridge.boot.get().then((state) => state.state === "blocked" && onBlocked(state));
   }, [admin.error, bridge, onBlocked]);
 
-  const chip = chipFor(admin.status);
-  useEffect(() => setWaiting(chip === "not_running"), [chip]);
-
-  const updatePrefs = useCallback(
-    async (patch: Parameters<DesktopBridge["prefs"]["set"]>[0]) =>
-      setPrefs(await bridge.prefs.set(patch)),
-    [bridge],
-  );
+  const onWaiting = useCallback((waiting: boolean) => setSetupWaiting(waiting), []);
+  const close = useCallback(() => setView("main"), []);
 
   if (!admin.status || !prefs) return <Splash />;
   if (needsSetup(admin.status, prefs))
     return (
-      <main className="drag-region flex min-h-full items-center justify-center px-4 py-10">
-        <section className="w-full max-w-sm rounded-2xl border bg-card p-6 shadow-xs/5">
-          <Logo className="size-10" />
-          <h1 className="mt-4 text-lg font-semibold">Finish setting up Hark</h1>
-          <button type="button" onClick={() => void updatePrefs({ setupCompleted: true })}>
-            Continue
-          </button>
-        </section>
-      </main>
+      <Setup bridge={bridge} admin={admin} prefs={prefs} onPrefs={setPrefs} onWaiting={onWaiting} />
     );
   return (
-    <Workspace
-      api={admin.api}
-      desktop={{
-        chip,
-        onChip: () => setView("settings"),
-        onPairPhone: () => setView("pair-phone"),
-        onSettings: () => setView("settings"),
-      }}
-    />
+    <>
+      <Workspace
+        api={admin.api}
+        desktop={{
+          chip: chipFor(admin.status),
+          onChip: () => setView("settings"),
+          onPairPhone: () => setView("pair-phone"),
+          onSettings: () => setView("settings"),
+        }}
+      />
+      {view === "settings" && (
+        <Settings
+          bridge={bridge}
+          admin={admin}
+          prefs={prefs}
+          onPrefs={setPrefs}
+          onClose={close}
+          onPairPhone={() => setView("pair-phone")}
+          minutesToday={minutes}
+        />
+      )}
+      {view === "pair-phone" && (
+        <Sheet title="Pair a phone" onClose={close}>
+          <div className="py-6">
+            <PairPhone bridge={bridge} admin={admin} />
+          </div>
+        </Sheet>
+      )}
+    </>
   );
 }
