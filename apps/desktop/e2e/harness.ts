@@ -102,11 +102,16 @@ export async function prepareHome(options: HomeOptions): Promise<PreparedHome> {
       2,
     ),
   );
-  if (options.setupCompleted ?? true)
-    writeFileSync(
-      join(home, "desktop.json"),
-      JSON.stringify({ version: 1, setupCompleted: true, launchAtLogin: false }),
-    );
+  // Shortcuts start off, so a test run never takes the real ones.
+  writeFileSync(
+    join(home, "desktop.json"),
+    JSON.stringify({
+      version: 1,
+      setupCompleted: options.setupCompleted ?? true,
+      launchAtLogin: false,
+      shortcuts: { call: null, mute: null },
+    }),
+  );
   const env: Record<string, string> = {
     HARK_HOME: home,
     T3CODE_HOME: t3Home,

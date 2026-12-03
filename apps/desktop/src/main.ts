@@ -11,6 +11,7 @@ import { defaultRun, harkHome, log, VERSION, writeFileAtomic } from "@hark/gatew
 import { Boot } from "./boot.ts";
 import { CallTracker } from "./calls.ts";
 import { SleepBlocker } from "./power.ts";
+import { Presence } from "./presence.ts";
 import { registerBridge } from "./ipc.ts";
 import { logFileSink } from "./logfile.ts";
 import { applyPatch, PrefsStore } from "./prefs.ts";
@@ -58,6 +59,8 @@ let shell_:
       sleep: SleepBlocker;
       command: (name: "start" | "hang-up" | "toggle-mute") => void;
       window: BrowserWindow;
+      presence: Presence | undefined;
+      prefs: PrefsStore;
     }
   | undefined;
 // The end-to-end tests reach the running pieces through the main process.
@@ -130,20 +133,38 @@ async function start(): Promise<void> {
     devTools: !app.isPackaged,
     args: [`--hark-version=${app.getVersion()}`],
     quitting: () => quitting,
-    onFirstHide: () => {},
+    onFirstHide: () => presence?.closeNotice(),
   });
 
-  const shortcutsActive = { call: false, mute: false };
+  /** Sends a call command to the page; a call started from outside always shows the window. */
+  const command = (name: "start" | "hang-up" | "toggle-mute") => {
+    if (name === "start") showWindow(window);
+    window?.webContents.send("hark:call.command", name);
+  };
+  const updates = (): UpdateState => ({ status: "off" });
+  const presence = selfTest
+    ? undefined
+    : new Presence({
+        prefs,
+        boot,
+        calls,
+        window: () => window,
+        command,
+        trayDir: join(here, "tray"),
+        manageLoginItem: app.isPackaged,
+        notify: !e2e,
+        updates: { ready: () => false, install: () => {}, check: () => {} },
+      });
+
   const prefsView = (): DesktopPrefs => {
     const value = prefs.get();
     return {
       setupCompleted: value.setupCompleted,
       launchAtLogin: value.launchAtLogin,
       shortcuts: { ...value.shortcuts },
-      shortcutsActive: { ...shortcutsActive },
+      shortcutsActive: { ...(presence?.shortcuts.active ?? { call: false, mute: false }) },
     };
   };
-  const updates = (): UpdateState => ({ status: "off" });
 
   registerBridge({
     boot: {
@@ -171,6 +192,7 @@ async function start(): Promise<void> {
       get: prefsView,
       set: (patch) => {
         prefs.update((current) => applyPatch(current, patch));
+        presence?.applyPrefs();
         return prefsView();
       },
     },
@@ -191,16 +213,9 @@ async function start(): Promise<void> {
     },
   });
 
-  log.info("loading the window");
-  /** Sends a call command to the page; a call started from outside always shows the window. */
-  const command = (name: "start" | "hang-up" | "toggle-mute") => {
-    if (name === "start") showWindow(window);
-    window?.webContents.send("hark:call.command", name);
-  };
-  shell_ = { boot, calls, sleep, command, window };
+  shell_ = { boot, calls, sleep, command, window, presence, prefs };
 
   await window.loadURL(`${ORIGIN}/`);
-  log.info("window loaded");
 
   if (selfTest) {
     const result = await runSelfTest(window);
@@ -225,6 +240,7 @@ async function start(): Promise<void> {
       app.quit();
     });
   });
+  app.on("will-quit", () => presence?.destroy());
   app.on("activate", () => showWindow(window));
   app.on("window-all-closed", () => {
     // The window is only ever hidden; nothing to do.

@@ -64,11 +64,13 @@ function Running({
   useEffect(() => bridge.ui.onNavigate(setView), [bridge]);
   useEffect(() => {
     if (view !== "settings") return;
+    // Whether a shortcut is held can change outside the page.
+    void bridge.prefs.get().then(setPrefs);
     void admin.api.state().then(
       (state) => setMinutes(state.minutesToday),
       () => setMinutes(null),
     );
-  }, [view, admin.api]);
+  }, [view, admin.api, bridge]);
 
   // The gateway went away (it crashed and could not restart): show why.
   useEffect(() => {

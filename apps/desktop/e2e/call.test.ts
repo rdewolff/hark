@@ -104,6 +104,23 @@ describe("a call in the app", () => {
     });
     expect(during).toEqual({ inCall: true, awake: true });
 
+    // The tray follows the call.
+    const trayInCall = await app.app.evaluate(() =>
+      (globalThis as any)
+        .harkShell()
+        .presence.tray.items.filter((item: any) => item.type !== "separator")
+        .map((item: any) => item.label),
+    );
+    expect(trayInCall[0]).toMatch(/^On a call · (Listening|Speaking) · 0:\d\d$/);
+    expect(trayInCall.slice(1)).toEqual([
+      "Hang up",
+      "Mute",
+      "Open Hark",
+      "Pair a phone…",
+      "Settings…",
+      "Quit Hark",
+    ]);
+
     // Closing the window hides it; the call stays connected.
     await app.app.evaluate(() => (globalThis as any).harkShell().window.close());
     await page.waitForTimeout(5_000);

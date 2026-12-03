@@ -38,4 +38,4 @@ export {
 } from "./state.ts";
 export { log, setSink } from "./log.ts";
 export { createPairingCode, formatCode, redeemPairingCode, revokeDevice } from "./devices.ts";
-export { defaultRun, type Run, type T3Cli, type T3Target } from "./t3-locate.ts";
+export { defaultRun, type Run, selectTarget, type T3Cli, type T3Target } from "./t3-locate.ts";
