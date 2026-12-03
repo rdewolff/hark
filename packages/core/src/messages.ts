@@ -69,6 +69,8 @@ const SAME_TEXT: Partial<Record<ErrorCode, string>> = {
 /** What to tell the user for each failure, and what fixes it. */
 export function describeError(error: unknown, audience: Audience = "cli"): string {
   if (!(error instanceof HarkError)) return error instanceof Error ? error.message : String(error);
+  // The gateway itself could not reach something (OpenAI, to check a key): its message says what.
+  if (error.code === "network" && error.status > 0) return error.message;
   const worded = ERROR_TEXT[error.code];
   if (worded) return worded[audience];
   const same = SAME_TEXT[error.code];

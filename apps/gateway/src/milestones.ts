@@ -13,7 +13,8 @@ export interface MilestoneDeps {
   store: StateStore;
   threads: Threads;
   t3: () => T3Client;
-  announce: "mine" | "all";
+  /** A function, so a config change takes effect without a restart. */
+  announce: "mine" | "all" | (() => "mine" | "all");
   /** Says it in the call, or keeps it for the next one. */
   deliver: (text: string) => void;
   onAuthExpired: () => void;
@@ -113,7 +114,9 @@ export class Milestones {
     if (!m.threadId || m.isSubagentChild) return;
     const watched = this.deps.threads.get(m.threadId);
     if (!watched) {
-      if (this.deps.announce !== "all" || m.parentThreadId !== null) return;
+      const announce =
+        typeof this.deps.announce === "function" ? this.deps.announce() : this.deps.announce;
+      if (announce !== "all" || m.parentThreadId !== null) return;
     }
 
     switch (m.type) {

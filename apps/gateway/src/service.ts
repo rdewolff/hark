@@ -1,3 +1,5 @@
+import { randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
 import type { Server } from "node:http";
 import { createAdaptorServer } from "@hono/node-server";
 import type { DoctorCheck, DoctorResult, ListenError } from "@hark/core/wire";
@@ -6,7 +8,20 @@ import type { Hono } from "hono";
 import { Gateway } from "./gateway.ts";
 import { log } from "./log.ts";
 import { createApp, type Env } from "./server.ts";
-import { type Config, CredentialStore, discoverT3Origin, harkHome, loadConfig } from "./state.ts";
+import {
+  acquireGatewayLock,
+  type Config,
+  CredentialStore,
+  discoverT3Origin,
+  GatewayBlockedError,
+  type GatewayLock,
+  harkHome,
+  InvalidFileError,
+  loadConfig,
+  readLock,
+  type Sealer,
+  VERSION,
+} from "./state.ts";
 import { discover, T3Client } from "./t3.ts";
 
 /**
@@ -42,9 +57,16 @@ export async function runDoctor(context: HarkContext): Promise<DoctorResult> {
   const { config, env } = context;
   const fetchImpl = context.fetchImpl ?? fetch;
   const credentials = context.credentials.read();
+  // Without the app's sealer (the command line), what vault.json holds cannot be read.
+  const vault = context.credentials.sealer ? null : context.credentials.readVault();
+  const KEPT = "kept by the Hark app (not readable from the command line)";
 
-  const key = env.OPENAI_API_KEY ?? credentials.openaiApiKey;
-  if (!key)
+  // The app prefers its stored key; the command line prefers the variable.
+  const key = context.credentials.sealer
+    ? credentials.openaiApiKey || env.OPENAI_API_KEY
+    : env.OPENAI_API_KEY || credentials.openaiApiKey;
+  if (!key && vault?.openaiApiKey) line("openai", "warn", `OpenAI API key: ${KEPT}`);
+  else if (!key)
     line("openai", false, "OpenAI API key: missing (set OPENAI_API_KEY or run `hark login`)");
   else {
     try {
@@ -84,7 +106,8 @@ export async function runDoctor(context: HarkContext): Promise<DoctorResult> {
   }
 
   const grant = credentials.t3;
-  if (!grant) line("t3_sign_in", false, "T3 Code sign-in: missing (run `hark login`)");
+  if (!grant && vault?.t3) line("t3_sign_in", "warn", `T3 Code sign-in: ${KEPT}`);
+  else if (!grant) line("t3_sign_in", false, "T3 Code sign-in: missing (run `hark login`)");
   else {
     const days = (Date.parse(grant.expiresAt) - Date.now()) / 86_400_000;
     if (days <= 0) line("t3_sign_in", false, "T3 Code sign-in: expired (run `hark login`)");
@@ -151,6 +174,12 @@ export async function runDoctor(context: HarkContext): Promise<DoctorResult> {
     true,
     `${credentials.devices.length} paired device${credentials.devices.length === 1 ? "" : "s"}`,
   );
+  if (vault) {
+    const holder = readLock(context.home);
+    if (holder?.host === "app")
+      line("app", true, `The Hark app is running the gateway (pid ${holder.pid})`);
+    else line("app", "warn", "The Hark app is not running, so neither is its gateway");
+  }
   return { ok: checks.every((check) => check.level !== "fail"), checks };
 }
 
@@ -167,6 +196,10 @@ export interface StartOptions {
   requireListen: boolean;
   /** Command-line overrides of `config.json`. */
   override?: Partial<Pick<Config, "listen" | "history">>;
+  /** The app's `safeStorage` sealer: secrets go to vault.json. */
+  sealer?: Sealer;
+  /** Test hook: how long to wait before taking over a lock whose holder looks asleep. */
+  staleLockWaitMs?: number;
   /** Test hooks. */
   persist?: boolean;
   fetchImpl?: typeof fetch;
@@ -257,25 +290,121 @@ function closeServer(server: Server | undefined): Promise<void> {
 export async function startGateway(options: StartOptions): Promise<RunningGateway> {
   const env = options.env ?? process.env;
   const home = options.home ?? harkHome(env);
-  const config: Config = { ...loadConfig(home), ...options.override };
-  // A first read surfaces a broken credentials.json before anything starts.
-  new CredentialStore(home).read();
 
+  // 1. Every file must parse before anything starts.
+  let config: Config;
+  try {
+    config = { ...loadConfig(home), ...options.override };
+    const store = new CredentialStore(home, options.sealer);
+    store.readFile();
+    store.readVault();
+  } catch (error) {
+    if (error instanceof InvalidFileError)
+      throw new GatewayBlockedError({
+        reason: "invalid_file",
+        file: error.file,
+        message: error.detail,
+      });
+    throw error;
+  }
+
+  // 2. One gateway per folder.
+  const instance = randomBytes(8).toString("hex");
+  const lock = await acquireGatewayLock(
+    home,
+    { host: options.host, version: VERSION, listen: config.listen, instance },
+    options.staleLockWaitMs === undefined ? {} : { staleWaitMs: options.staleLockWaitMs },
+  );
+
+  try {
+    // 3. A 0.1.0 gateway takes no lock: it answers health without an instance id.
+    const older = await probeHealth(config.listen, options.fetchImpl);
+    if (older && !older.instance)
+      throw new GatewayBlockedError({
+        reason: "other_gateway",
+        other: { pid: null, host: "cli", version: older.version },
+      });
+    return await startLocked(options, { env, home, config, instance, lock });
+  } catch (error) {
+    lock.release();
+    throw error;
+  }
+}
+
+/** `GET http://<listen>/v1/health`, 800 ms; `null` when nothing Hark-like answers. */
+async function probeHealth(
+  listen: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<{ version: string | null; instance: string | null } | null> {
+  let host: string;
+  let port: number;
+  try {
+    ({ host, port } = parseListen(listen));
+  } catch {
+    return null;
+  }
+  if (port === 0) return null;
+  if (host === "0.0.0.0" || host === "::" || host === "") host = "127.0.0.1";
+  try {
+    const response = await fetchImpl(
+      `http://${host.includes(":") ? `[${host}]` : host}:${port}/v1/health`,
+      { signal: AbortSignal.timeout(800) },
+    );
+    const body = (await response.json()) as { ok?: unknown; version?: unknown; instance?: unknown };
+    if (body.ok !== true) return null;
+    return {
+      version: typeof body.version === "string" ? body.version : null,
+      instance: typeof body.instance === "string" ? body.instance : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function startLocked(
+  options: StartOptions,
+  context: {
+    env: NodeJS.ProcessEnv;
+    home: string;
+    config: Config;
+    instance: string;
+    lock: GatewayLock;
+  },
+): Promise<RunningGateway> {
+  const { env, home, config, instance, lock } = context;
   const gateway = new Gateway({
     config,
     home,
     env,
     host: options.host,
+    instance,
+    ...(options.sealer ? { sealer: options.sealer } : {}),
+    preferStoredKey: options.host === "app",
     ...(options.persist === undefined ? {} : { persist: options.persist }),
     ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
   });
+  let server: Server | undefined;
+  let status: ListenStatus = { address: config.listen, ok: false, error: null };
+  const relisten = async (address: string): Promise<ListenStatus> => {
+    parseListen(address);
+    const previous = server;
+    server = undefined;
+    await closeServer(previous);
+    return listen(address);
+  };
   const app = createApp(gateway, {
     ...(options.webRoot ? { webRoot: options.webRoot } : {}),
     ...options.appOptions,
+    admin: {
+      gateway,
+      env,
+      listen: () => status,
+      relisten,
+      ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+      webBuilt: options.webRoot !== undefined && existsSync(options.webRoot),
+    },
   });
 
-  let server: Server | undefined;
-  let status: ListenStatus = { address: config.listen, ok: false, error: null };
   const listen = async (address: string): Promise<ListenStatus> => {
     try {
       server = await listenOn(app, address);
@@ -301,19 +430,17 @@ export async function startGateway(options: StartOptions): Promise<RunningGatewa
     gateway,
     app,
     listen: () => status,
-    async relisten(address) {
-      parseListen(address);
-      const previous = server;
-      server = undefined;
-      await closeServer(previous);
-      return listen(address);
-    },
+    relisten,
     async stop() {
       if (stopped) return;
       stopped = true;
       const closing = closeServer(server);
-      await gateway.stop();
-      await closing;
+      try {
+        await gateway.stop();
+        await closing;
+      } finally {
+        lock.release();
+      }
     },
   };
 }

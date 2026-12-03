@@ -11,6 +11,8 @@ import { Milestones } from "./milestones.ts";
 import {
   type Config,
   CredentialStore,
+  type Device,
+  type Sealer,
   discoverT3Origin,
   harkHome,
   StateStore,
@@ -28,17 +30,30 @@ export type GatewayErrorCode =
   | "t3_auth_expired"
   | "not_found"
   | "call_ending"
-  | "bad_request";
+  | "bad_request"
+  | "network"
+  | "keychain_failed"
+  | "no_public_url"
+  | "openai_key_rejected"
+  | "openai_model_unavailable"
+  | "t3_not_installed"
+  | "t3_not_running"
+  | "t3_too_old"
+  | "t3_cli_missing"
+  | "t3_cli_failed"
+  | "t3_wrong_code_kind"
+  | "t3_refused"
+  | "tailscale_permission_denied"
+  | "tailscale_not_logged_in"
+  | "tailscale_failed";
+
+export type GatewayErrorStatus = 400 | 401 | 404 | 409 | 500 | 502 | 503;
 
 export class GatewayError extends Error {
   override readonly name = "GatewayError";
   readonly code: GatewayErrorCode;
-  readonly status: 400 | 401 | 404 | 409 | 502 | 503;
-  constructor(
-    code: GatewayErrorCode,
-    message: string,
-    status: 400 | 401 | 404 | 409 | 502 | 503 = 502,
-  ) {
+  readonly status: GatewayErrorStatus;
+  constructor(code: GatewayErrorCode, message: string, status: GatewayErrorStatus = 502) {
     super(message);
     this.code = code;
     this.status = status;
@@ -49,6 +64,12 @@ export interface GatewayOptions {
   config: Config;
   /** Who runs the gateway: `hark serve` ("cli", the default) or the desktop app ("app"). */
   host?: GatewayHost;
+  /** Seals the secrets into vault.json (the desktop app). */
+  sealer?: Sealer;
+  /** A stored OpenAI key wins over `OPENAI_API_KEY` (the app); the CLI prefers the variable. */
+  preferStoredKey?: boolean;
+  /** Fixed by `startGateway`, which writes it into the lock before the gateway exists. */
+  instance?: string;
   home?: string;
   env?: NodeJS.ProcessEnv;
   persist?: boolean;
@@ -62,6 +83,15 @@ export type { GatewaySnapshot } from "@hark/core/wire";
 const SEED_TURNS = 20;
 const SEED_SUMMARY_CHARS = 1_500;
 const EXPIRY_WARNING_MS = 7 * 86_400_000;
+
+/** The desktop app's own window, which needs no pairing. Not stored, and cannot be revoked. */
+export const LOCAL_DEVICE: Device = {
+  id: "local",
+  name: "This computer",
+  tokenSha256: "",
+  createdAt: new Date(0).toISOString(),
+  lastSeenAt: null,
+};
 
 /** Everything `hark serve` holds: credentials, state, the milestone follower, and at most one call. */
 export class Gateway {
@@ -81,22 +111,25 @@ export class Gateway {
   private readonly env: NodeJS.ProcessEnv;
   readonly options: GatewayOptions;
   readonly host: GatewayHost;
+  readonly home: string;
   /** A random id, also in `GET /v1/health`: answers "is the gateway at this address me?". */
-  readonly instance = randomBytes(8).toString("hex");
+  readonly instance: string;
 
   constructor(options: GatewayOptions) {
     this.options = options;
     this.host = options.host ?? "cli";
+    this.instance = options.instance ?? randomBytes(8).toString("hex");
     const home = options.home ?? harkHome(options.env);
     this.env = options.env ?? process.env;
     this.store = new StateStore(home, { persist: options.persist ?? true });
-    this.credentials = new CredentialStore(home);
+    this.home = home;
+    this.credentials = new CredentialStore(home, options.sealer);
     this.threads = new Threads(this.store, this.hub, () => this.t3());
     this.milestones = new Milestones({
       store: this.store,
       threads: this.threads,
       t3: () => this.t3(),
-      announce: options.config.announce,
+      announce: () => this.config.announce,
       deliver: (text) => this.deliver(text),
       onAuthExpired: () => this.authExpired(),
     });
@@ -107,6 +140,27 @@ export class Gateway {
 
   get config(): Config {
     return this.options.config;
+  }
+
+  /** Takes a new config. A call already open keeps the settings it started with. */
+  setConfig(next: Config): void {
+    this.options.config = next;
+    this.client = undefined;
+  }
+
+  /** The OpenAI key calls use, and where it comes from. */
+  openaiKeySource(): { key: string; source: "app" | "file" | "env" } | null {
+    const stored = this.safeCredentials()?.openaiApiKey ?? null;
+    const storedSource = this.credentials.sealer ? "app" : "file";
+    const env = this.env.OPENAI_API_KEY || null;
+    if (this.options.preferStoredKey) {
+      if (stored) return { key: stored, source: storedSource };
+      if (env) return { key: env, source: "env" };
+      return null;
+    }
+    if (env) return { key: env, source: "env" };
+    if (stored) return { key: stored, source: storedSource };
+    return null;
   }
 
   /** The T3 client for the current credentials; rebuilt after `hark login` writes new ones. */
@@ -133,6 +187,29 @@ export class Gateway {
     this.revocationTimer = setInterval(() => this.endRevokedCall(), 15_000);
     this.revocationTimer.unref();
     this.checkExpiry();
+    this.checkUnreadable();
+  }
+
+  /** A sealed secret that no longer opens (keychain entry deleted): say so; setup asks again. */
+  private checkUnreadable(): void {
+    let unreadable: string[] = [];
+    try {
+      unreadable = this.credentials.unreadable();
+    } catch {
+      return;
+    }
+    if (unreadable.includes("openaiApiKey"))
+      this.notice(
+        "warning",
+        "secret_unreadable",
+        "Hark could not read its saved OpenAI key from the system keychain. Enter it again.",
+      );
+    if (unreadable.includes("t3"))
+      this.notice(
+        "warning",
+        "secret_unreadable",
+        "Hark could not read its saved T3 Code connection from the system keychain. Connect again.",
+      );
   }
 
   async stop(): Promise<void> {
@@ -174,7 +251,7 @@ export class Gateway {
   }
 
   private openaiKey(): string {
-    const key = this.env.OPENAI_API_KEY ?? this.credentials.read().openaiApiKey;
+    const key = this.openaiKeySource()?.key;
     if (!key)
       throw new GatewayError(
         "openai_auth",
@@ -218,7 +295,7 @@ export class Gateway {
         expiresAt: grant?.expiresAt ?? null,
         access: grant?.access ?? null,
       },
-      voiceConfigured: Boolean(this.env.OPENAI_API_KEY ?? this.safeCredentials()?.openaiApiKey),
+      voiceConfigured: this.openaiKeySource() !== null,
       call: this.call?.isOpen
         ? { callId: this.call.callId, state: this.call.state, startedAt: this.call.startedAt }
         : null,
@@ -279,7 +356,7 @@ export class Gateway {
 
   /** A revoked device loses its call too, not only its next request. */
   endRevokedCall(): void {
-    if (!this.call?.isOpen || !this.callDevice) return;
+    if (!this.call?.isOpen || !this.callDevice || this.callDevice === LOCAL_DEVICE.id) return;
     const device = this.callDevice;
     if (!this.credentials.read().devices.some((d) => d.id === device))
       void this.call.close("revoked");

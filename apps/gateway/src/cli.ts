@@ -11,6 +11,7 @@ import {
   type Config,
   CredentialStore,
   discoverT3Origin,
+  GatewayBlockedError,
   harkHome,
   loadConfig,
   VERSION,
@@ -30,6 +31,8 @@ Commands
               --code <code>       T3 Code on another computer: a code from \`t3 auth pairing create\` there
               --browser           Approve on T3 Code's page in the browser instead
               --no-browser        With --browser: print the approval URL instead of opening it
+              --force             Store a sign-in for the command line even when the Hark app
+                                  keeps its own
   serve     Run the gateway
               --listen <host:port>  (default from config, 127.0.0.1:3774)
               --no-history          Keep no conversation turns between calls
@@ -147,10 +150,22 @@ async function commandLogin(args: string[]): Promise<void> {
       access: { type: "string" },
       browser: { type: "boolean" },
       "no-browser": { type: "boolean" },
+      force: { type: "boolean" },
     },
   });
   const config = loadConfig();
   const store = new CredentialStore();
+  const vault = store.readVault();
+  if (vault?.t3 && !values.force) {
+    console.error(
+      `The Hark app keeps the T3 Code sign-in for ${harkHome()} and renews it by itself. Reconnect from Hark's Settings.`,
+    );
+    console.error(
+      "To store a separate, unencrypted sign-in for the command line anyway, run `hark login --force`.",
+    );
+    process.exitCode = 1;
+    return;
+  }
   const origin = t3OriginFor(config, values.origin);
   let access = values.access as AccessLevel | undefined;
   if (access && !ACCESS_LEVELS.includes(access))
@@ -203,7 +218,7 @@ async function commandLogin(args: string[]): Promise<void> {
     `Connected${grant.access ? ` with ${ACCESS_NAMES[grant.access] ?? grant.access}` : ""}. The sign-in lasts ${days} days; run \`hark login\` again before it ends.`,
   );
 
-  if (!process.env.OPENAI_API_KEY && !store.read().openaiApiKey) {
+  if (!process.env.OPENAI_API_KEY && !store.read().openaiApiKey && !vault?.openaiApiKey) {
     if (process.stdin.isTTY) {
       const key = await prompt("OpenAI API key (sk-…, stored in credentials.json): ", true);
       if (key) {
@@ -233,6 +248,17 @@ async function commandLogin(args: string[]): Promise<void> {
   }
 }
 
+function blockedMessage(error: GatewayBlockedError, listen: string): string {
+  const blocked = error.blocked;
+  if (blocked.reason === "invalid_file") return `${blocked.file} is invalid:\n${blocked.message}`;
+  const { pid, host, version } = blocked.other;
+  if (host === "app" && pid)
+    return `The Hark app is already running the gateway for ${harkHome()} (pid ${pid}). Quit Hark first.`;
+  if (pid)
+    return `\`hark serve\` is already running for ${harkHome()} (pid ${pid}). Stop it first.`;
+  return `A Hark gateway${version ? ` (version ${version})` : ""} is already answering on ${listen}. Stop it first.`;
+}
+
 async function commandServe(args: string[]): Promise<void> {
   const { values } = parseArgs({
     args,
@@ -256,12 +282,18 @@ async function commandServe(args: string[]): Promise<void> {
   const root = webRoot();
   if (!root) log.warn("The web app is not built; only the API is served.");
 
-  const running = await startGateway({
-    host: "cli",
-    requireListen: true,
-    ...(root ? { webRoot: root } : {}),
-    override: { listen, ...(values["no-history"] ? { history: false } : {}) },
-  });
+  let running;
+  try {
+    running = await startGateway({
+      host: "cli",
+      requireListen: true,
+      ...(root ? { webRoot: root } : {}),
+      override: { listen, ...(values["no-history"] ? { history: false } : {}) },
+    });
+  } catch (error) {
+    if (error instanceof GatewayBlockedError) throw new Error(blockedMessage(error, listen));
+    throw error;
+  }
   const { port } = parseListen(running.listen().address);
   const url = `http://${host.includes(":") ? `[${host}]` : host}:${port}`;
   log.info(`Hark ${VERSION} listening on ${url}`);

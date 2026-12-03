@@ -46,6 +46,8 @@ export interface FakeOpenAI {
   emit: (event: Record<string, unknown>) => void;
   dropSocket: () => void;
   createStatus: number;
+  /** Status of `GET /v1/models/:id` for a good key. */
+  modelStatus: number;
   autoClose: boolean;
   close: () => Promise<void>;
 }
@@ -62,6 +64,7 @@ export async function startFakeOpenAI(): Promise<FakeOpenAI> {
     emit: (event) => socket?.send(JSON.stringify(event)),
     dropSocket: () => socket?.terminate(),
     createStatus: 201,
+    modelStatus: 200,
     autoClose: true,
     close: async () => {
       for (const client of wss.clients) client.terminate();
@@ -70,6 +73,20 @@ export async function startFakeOpenAI(): Promise<FakeOpenAI> {
     },
   };
   const server = createServer(async (request: IncomingMessage, response: ServerResponse) => {
+    const model = /^\/v1\/models\/([^/]+)$/.exec(request.url ?? "");
+    if (request.method === "GET" && model) {
+      const status = request.headers.authorization !== "Bearer sk-test" ? 401 : fake.modelStatus;
+      response
+        .writeHead(status, { "content-type": "application/json" })
+        .end(
+          JSON.stringify(
+            status === 200
+              ? { id: decodeURIComponent(model[1]!), object: "model" }
+              : { error: { message: status === 401 ? "Incorrect API key" : "model not found" } },
+          ),
+        );
+      return;
+    }
     if (request.method === "POST" && request.url === "/v1/live/sessions") {
       const body = JSON.parse(await readBody(request)) as Record<string, unknown>;
       if (request.headers.authorization !== "Bearer sk-test") {
@@ -329,4 +346,23 @@ export async function startFakeT3(): Promise<FakeT3> {
   const port = await listen(server);
   fake.origin = `http://127.0.0.1:${port}`;
   return fake;
+}
+
+// ---------------------------------------------------------------------------
+// A sealer for tests: reversible, never touches a keychain. `broken` makes `open` fail, as when the
+// keychain entry was deleted; `refuse` makes `seal` throw, as when the keychain is locked.
+
+export function fakeSealer(options: { broken?: boolean; refuse?: boolean } = {}) {
+  const state = { broken: options.broken ?? false, refuse: options.refuse ?? false };
+  return {
+    state,
+    seal(plain: string): string {
+      if (state.refuse) throw new Error("keychain locked");
+      return `sealed:${Buffer.from(plain).toString("base64")}`;
+    },
+    open(sealed: string): string | null {
+      if (state.broken || !sealed.startsWith("sealed:")) return null;
+      return Buffer.from(sealed.slice(7), "base64").toString();
+    },
+  };
 }
