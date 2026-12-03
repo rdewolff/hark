@@ -197,10 +197,19 @@ interface RuntimeRecord {
   port?: unknown;
 }
 
-function readRecord(path: string): RuntimeRecord | null {
+function readText(path: string): string | null {
   try {
-    const parsed = JSON.parse(readFileSync(path, "utf8")) as unknown;
-    return parsed && typeof parsed === "object" ? (parsed as RuntimeRecord) : null;
+    return readFileSync(path, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+function parseObject<T>(text: string | null): T | null {
+  if (text === null) return null;
+  try {
+    const parsed = JSON.parse(text) as unknown;
+    return parsed && typeof parsed === "object" ? (parsed as T) : null;
   } catch {
     return null;
   }
@@ -245,6 +254,8 @@ export interface LocateOptions {
   run: Run;
   fetchImpl?: typeof fetch;
   exists?: (path: string) => boolean;
+  /** Reads a text file, `null` when missing; tests pass a fake. */
+  read?: (path: string) => string | null;
 }
 
 /**
@@ -254,8 +265,10 @@ export interface LocateOptions {
  */
 export async function locateNative(options: LocateOptions): Promise<T3Target> {
   const home = t3HomeFor(options.env, options.config, options.platform);
-  const record = readRecord(
-    pathFor(options.platform).join(home, "userdata", "server-runtime.json"),
+  const record = parseObject<RuntimeRecord>(
+    (options.read ?? readText)(
+      pathFor(options.platform).join(home, "userdata", "server-runtime.json"),
+    ),
   );
   const pid = typeof record?.pid === "number" ? record.pid : null;
   const recorded = typeof record?.origin === "string" ? record.origin.replace(/\/$/, "") : null;
@@ -282,9 +295,181 @@ export async function locateNative(options: LocateOptions): Promise<T3Target> {
   };
 }
 
-/** Every T3 Code Hark could control. WSL targets are added on Windows (§8.3). */
+/** Every T3 Code Hark could control: the native one, and on Windows a WSL one when asked (§8.3). */
 export async function locateT3(options: LocateOptions): Promise<T3Target[]> {
-  return [await locateNative(options)];
+  const native = await locateNative(options);
+  if (options.platform !== "win32") return [native];
+  const wsl = wslWanted(options, native.home);
+  if (!wsl) return [native];
+  return [native, await locateWsl(options, wsl.distro)];
+}
+
+// ---------------------------------------------------------------------------
+// WSL (Windows only)
+
+/** T3 Code's own pattern for a distro name, checked before the name is passed to wsl.exe. */
+export const DISTRO_NAME = /^(?!\.{1,2}$)[\w.-](?:[\w .-]*[\w.-])?$/;
+
+/**
+ * Whether to look at WSL at all, since probing a stopped distro starts it: T3 Code's desktop
+ * settings enable its WSL backend, or the user chose a WSL target in setup.
+ */
+export function wslWanted(
+  options: Pick<LocateOptions, "config" | "read">,
+  nativeHome: string,
+): { distro: string | null } | null {
+  const configured = options.config.t3Target;
+  if (configured?.startsWith("wsl:")) {
+    const name = configured.slice(4);
+    return { distro: name === "default" ? null : name };
+  }
+  const settings = parseObject<{
+    wslBackendEnabled?: unknown;
+    wslMode?: unknown;
+    wslDistro?: unknown;
+  }>((options.read ?? readText)(win32.join(nativeHome, "userdata", "desktop-settings.json")));
+  if (!settings) return null;
+  const enabled =
+    settings.wslBackendEnabled === true ||
+    (settings.wslBackendEnabled === undefined && settings.wslMode === "wsl");
+  if (!enabled) return null;
+  return {
+    distro:
+      typeof settings.wslDistro === "string" && settings.wslDistro.trim()
+        ? settings.wslDistro.trim()
+        : null,
+  };
+}
+
+/** Runs inside the distro on stdin of `wsl.exe -- bash -l -s`: a login shell sees T3CODE_HOME. */
+export const WSL_PROBE = `home="\${T3CODE_HOME:-$HOME/.t3}"
+record="$home/userdata/server-runtime.json"
+printf 'home:%s\\n' "$home"
+[ -r "$record" ] && printf 'record:%s\\n' "$(tr -d '\\n' < "$record")"
+pid="$(sed -n 's/.*"pid":\\([0-9]*\\).*/\\1/p' "$record" 2>/dev/null)"
+if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+  printf 'alive:1\\n'
+  exe="$(readlink "/proc/$pid/exe" 2>/dev/null)"
+  [ "\${exe##*/}" = t3 ] && printf 'cli:%s\\n' "$exe"
+fi
+for c in "$HOME/.local/bin/t3" "$(command -v t3 2>/dev/null)"; do
+  [ -n "$c" ] && [ -x "$c" ] && printf 'cli:%s\\n' "$c"
+done
+printf 'ip:%s\\n' "$(hostname -I 2>/dev/null | cut -d' ' -f1)"
+`;
+
+export interface WslProbe {
+  home: string | null;
+  record: RuntimeRecord | null;
+  alive: boolean;
+  cli: string | null;
+  ip: string | null;
+}
+
+export function parseWslProbe(stdout: string): WslProbe {
+  const probe: WslProbe = { home: null, record: null, alive: false, cli: null, ip: null };
+  for (const line of stdout.split(/\r?\n/)) {
+    const colon = line.indexOf(":");
+    if (colon < 0) continue;
+    const key = line.slice(0, colon);
+    const value = line.slice(colon + 1).trim();
+    if (key === "home" && value) probe.home ??= value;
+    else if (key === "record") probe.record ??= parseObject<RuntimeRecord>(value);
+    else if (key === "alive") probe.alive = value === "1";
+    else if (key === "cli" && value) probe.cli ??= value;
+    else if (key === "ip" && value) probe.ip ??= value;
+  }
+  return probe;
+}
+
+function wslArgs(distro: string | null): string[] {
+  return [...(distro ? ["-d", distro] : []), "--", "bash", "-l", "-s"];
+}
+
+/** The WSL target: probe the distro, then find the server on loopback or the distro's IP. */
+export async function locateWsl(options: LocateOptions, distro: string | null): Promise<T3Target> {
+  const target: T3Target = {
+    id: `wsl:${distro ?? "default"}`,
+    kind: "wsl",
+    label: distro ? `WSL (${distro})` : "WSL",
+    home: "~/.t3",
+    origin: null,
+    running: false,
+    serverVersion: null,
+    cli: null,
+  };
+  if (distro !== null && !DISTRO_NAME.test(distro)) return target;
+  let probe: WslProbe;
+  try {
+    const result = await options.run("wsl.exe", wslArgs(distro), {
+      input: WSL_PROBE,
+      timeoutMs: 30_000,
+      env: options.env,
+    });
+    if (result.code !== 0) return target;
+    probe = parseWslProbe(result.stdout);
+  } catch {
+    return target; // no wsl.exe, or the distro did not start
+  }
+  if (probe.home) target.home = probe.home;
+  if (probe.cli) target.cli = { via: "wsl", distro, file: probe.cli, home: target.home };
+  const record = probe.record;
+  let port = typeof record?.port === "number" ? record.port : null;
+  if (port === null && typeof record?.origin === "string") {
+    try {
+      port = Number(new URL(record.origin).port) || null;
+    } catch {
+      port = null;
+    }
+  }
+  if (!probe.alive || port === null) return target;
+  // Loopback first (mirrored networking), then the distro's IP, which T3 Code's own app prefers
+  // because Windows' loopback forwarding into WSL fails on some machines.
+  const candidates = [`http://127.0.0.1:${port}`];
+  if (probe.ip && /^[\d.]+$/.test(probe.ip)) candidates.push(`http://${probe.ip}:${port}`);
+  for (const origin of candidates) {
+    if (await identifiesAsT3(origin, options.fetchImpl)) {
+      target.origin = origin;
+      target.running = true;
+      target.serverVersion =
+        typeof record?.serverVersion === "string" ? record.serverVersion : null;
+      break;
+    }
+  }
+  return target;
+}
+
+/** `wsl.exe --list --verbose`: UTF-16 on most systems; parsed as T3 Code does. */
+export function parseWslList(stdout: string): Array<{ name: string; isDefault: boolean }> {
+  // UTF-16LE read as UTF-8: ASCII characters each followed by a NUL, and a garbled byte-order mark.
+  const text = stdout
+    .split(String.fromCharCode(0))
+    .join("")
+    .replace(/^[\uFEFF\uFFFD]+/, "");
+  const lines = text.split(/\r?\n/).filter((line) => line.trim().length > 0);
+  const out: Array<{ name: string; isDefault: boolean }> = [];
+  for (const line of lines.slice(1)) {
+    const isDefault = line.trimStart().startsWith("*");
+    const cleaned = (isDefault ? line.trimStart().slice(1) : line).trim();
+    const fields = cleaned.split(/\s{2,}/);
+    if (fields.length < 3) continue;
+    const name = fields[0]!.trim();
+    const version = Number.parseInt(fields[2]!, 10);
+    if (!DISTRO_NAME.test(name) || (version !== 1 && version !== 2)) continue;
+    out.push({ name, isDefault });
+  }
+  return out;
+}
+
+export async function listWslDistros(
+  run: Run,
+): Promise<Array<{ name: string; isDefault: boolean }>> {
+  try {
+    const result = await run("wsl.exe", ["--list", "--verbose"], { timeoutMs: 10_000 });
+    return result.code === 0 ? parseWslList(result.stdout) : [];
+  } catch {
+    return [];
+  }
 }
 
 /** `config.t3Target`, or the native target when it runs, or the only running one. */

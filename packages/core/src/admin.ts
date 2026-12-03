@@ -28,6 +28,15 @@ export class HarkAdmin {
     return this.api.request("POST", "/v1/admin/t3/sign-in", request);
   }
 
+  async wslDistros(): Promise<Array<{ name: string; isDefault: boolean }>> {
+    return (
+      await this.api.request<{ distros: Array<{ name: string; isDefault: boolean }> }>(
+        "GET",
+        "/v1/admin/t3/wsl-distros",
+      )
+    ).distros;
+  }
+
   signOut(): Promise<void> {
     return this.api.request("POST", "/v1/admin/t3/sign-out", {});
   }

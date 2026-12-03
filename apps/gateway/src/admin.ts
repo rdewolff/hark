@@ -8,7 +8,7 @@ import { type Gateway, GatewayError } from "./gateway.ts";
 import { disableServe, enableServe, type RemoteDeps, remoteStatus } from "./remote.ts";
 import type { Env } from "./server.ts";
 import { type AccessLevel, revokeToken } from "./t3.ts";
-import { selectTarget, versionSupported } from "./t3-locate.ts";
+import { listWslDistros, selectTarget, versionSupported } from "./t3-locate.ts";
 import { type ListenStatus, parseListen, runDoctor } from "./service.ts";
 import {
   type Config,
@@ -219,6 +219,16 @@ export function adminRoutes(deps: AdminDeps): Hono<Env> {
     });
     return c.json({ access: result.access, expiresAt: result.expiresAt });
   });
+
+  // Windows: the distros `wsl.exe --list --verbose` reports, for "T3 Code runs in WSL".
+  admin.get("/t3/wsl-distros", async (c) =>
+    c.json({
+      distros:
+        (gateway.options.platform ?? process.platform) === "win32"
+          ? await listWslDistros(gateway.run)
+          : [],
+    }),
+  );
 
   admin.post("/t3/sign-out", async (c) => {
     const grant = gateway.credentials.read().t3;

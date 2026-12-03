@@ -283,6 +283,7 @@ export function T3Step({
       ) : (
         <LinkButton onClick={() => setFinding(true)}>Can't find T3 Code?</LinkButton>
       )}
+      {finding && bridge.platform === "win32" && <WslChooser admin={admin} />}
     </div>
   );
 
@@ -627,6 +628,41 @@ function Finish({
       >
         Start talking
       </Button>
+    </div>
+  );
+}
+
+/** Windows: "T3 Code runs in WSL", with the distros wsl.exe lists. */
+function WslChooser({ admin }: { admin: AdminState }) {
+  const [distros, setDistros] = useState<Array<{ name: string; isDefault: boolean }> | null>(null);
+  const action = useAction();
+  useEffect(() => {
+    void admin.admin.wslDistros().then(setDistros, () => setDistros([]));
+  }, [admin.admin]);
+  if (!distros) return null;
+  if (!distros.length) return <Muted className="mt-3">No WSL distributions found.</Muted>;
+  return (
+    <div className="mt-4">
+      <p className="text-sm font-medium">T3 Code runs in WSL</p>
+      <div className="mt-2 flex flex-wrap gap-2">
+        {distros.map((distro) => (
+          <Button
+            key={distro.name}
+            size="sm"
+            variant="outline"
+            onClick={() =>
+              void action.run(distro.name, () =>
+                admin.act((a) => a.updateConfig({ t3Target: `wsl:${distro.name}` })),
+              )
+            }
+          >
+            <Spinner show={action.busy === distro.name} />
+            {distro.name}
+            {distro.isDefault ? " (default)" : ""}
+          </Button>
+        ))}
+      </div>
+      <ErrorLine error={action.error} />
     </div>
   );
 }
