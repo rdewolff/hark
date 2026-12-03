@@ -14,7 +14,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { z } from "zod";
 
-export const VERSION = "0.1.0";
+export const VERSION = "0.2.0";
 
 export function harkHome(env: NodeJS.ProcessEnv = process.env): string {
   return env.HARK_HOME ?? join(homedir(), ".hark");

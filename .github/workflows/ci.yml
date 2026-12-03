@@ -59,3 +59,29 @@ jobs:
         run: pnpm --filter @hark/desktop self-test
       - name: End-to-end tests (Playwright, unpackaged)
         run: pnpm --filter @hark/desktop e2e
+      - name: Package, unsigned (macOS, universal)
+        if: runner.os == 'macOS'
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: pnpm --filter @hark/desktop run pack --universal
+      - name: Package, unsigned (Windows, x64 NSIS installer and folder)
+        if: runner.os == 'Windows'
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: pnpm --filter @hark/desktop run dist --win nsis --x64
+      - name: Both architectures in the macOS executable
+        if: runner.os == 'macOS'
+        run: |
+          archs="$(lipo -archs "apps/desktop/release/mac-universal/Hark.app/Contents/MacOS/Hark")"
+          echo "$archs"
+          case "$archs" in *x86_64*arm64*|*arm64*x86_64*) ;; *) exit 1 ;; esac
+      - name: Self-test, packaged (and ELECTRON_RUN_AS_NODE ignored)
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            exe="$PWD/apps/desktop/release/mac-universal/Hark.app/Contents/MacOS/Hark"
+          else
+            exe="$PWD/apps/desktop/release/win-unpacked/Hark.exe"
+          fi
+          pnpm --filter @hark/desktop self-test "$exe"
+          pnpm --filter @hark/desktop self-test "$exe" --as-node
