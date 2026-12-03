@@ -21,6 +21,7 @@ import { Orb } from "./components/Orb";
 import { Threads } from "./components/Threads";
 import { Button, T } from "./components/ui";
 import { nativeRtc } from "./rtc";
+import { useStartRequest } from "./startRequests";
 import { useTheme } from "./theme";
 
 const HOOKS = { beforeStart: beforeCall, afterEnd: afterCall };
@@ -29,6 +30,8 @@ export function HomeScreen({ api, onUnpair }: { api: HarkApi; onUnpair: () => vo
   const theme = useTheme();
   const gateway = useGateway(api, { onUnauthorized: onUnpair });
   const call = useCall(gateway, nativeRtc, HOOKS);
+  // A tap on the widget or the quick action starts the call, as the Call button below does.
+  useStartRequest({ paired: true, phase: call.phase }, () => void call.start());
   const connected = gateway.connection === "connected";
   const signedIn = gateway.snapshot?.environment.signedIn ?? false;
   const host = gateway.snapshot?.environment.origin

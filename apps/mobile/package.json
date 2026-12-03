@@ -13,6 +13,7 @@
     "doctor": "expo-doctor"
   },
   "dependencies": {
+    "@bacons/apple-targets": "5.0.0",
     "@config-plugins/react-native-webrtc": "15.0.2",
     "@expo-google-fonts/dm-sans": "0.4.2",
     "@hark/core": "workspace:*",

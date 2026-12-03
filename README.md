@@ -218,6 +218,23 @@ npx expo run:ios       # or: npx expo run:android
 
 It keeps the call going with the screen locked: through the audio background mode on iOS, and a microphone foreground service with a notification on Android. Audio goes to a connected headset, otherwise the loudspeaker.
 
+On iOS you can start a call in one tap, without opening the app first: add the **Hark** widget to the Home Screen (or its round variant to the Lock Screen), or touch and hold the app icon and choose **Start a call**. Only those taps and the Call button start a call. A link can't: `hark://call` opens the app and nothing more. The widget's button needs iOS 17; on iOS 16 the widget opens the app and you press Call.
+
+The widget is a second target with its own bundle identifier (`dev.hark.voice.widget`), so a signed build needs your Apple team: set `APPLE_TEAM_ID` when you run `npx expo prebuild` or `npx expo run:ios --device`. It has no entitlements and no App Group.
+
+For TestFlight, raise `ios.buildNumber` in `app.config.ts`, then archive unsigned and let Apple sign at export. This needs an App Store Connect API key and no registered device:
+
+```sh
+npx expo prebuild -p ios --clean
+xcodebuild -workspace ios/Hark.xcworkspace -scheme Hark -configuration Release \
+  -destination 'generic/platform=iOS' -archivePath build/Hark.xcarchive archive CODE_SIGNING_ALLOWED=NO
+xcodebuild -exportArchive -archivePath build/Hark.xcarchive -exportPath build/export \
+  -exportOptionsPlist ExportOptions.plist -allowProvisioningUpdates \
+  -authenticationKeyPath <AuthKey.p8> -authenticationKeyID <key id> -authenticationKeyIssuerID <issuer id>
+```
+
+`ExportOptions.plist` holds `method` `app-store-connect`, `destination` `upload`, `signingStyle` `automatic` and your `teamID`. Xcode registers the widget's bundle identifier on the first export.
+
 ## Privacy and security
 
 - Your audio goes from your device straight to OpenAI, under your API account and OpenAI's terms. It does not pass through the gateway.

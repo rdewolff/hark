@@ -10,6 +10,10 @@ const config: ExpoConfig = {
   userInterfaceStyle: "automatic",
   ios: {
     bundleIdentifier: "dev.hark.voice",
+    // Raise for every TestFlight upload. The widget extension takes the same number.
+    buildNumber: "2",
+    // Signing needs a team; the widget target takes it from here. Not kept in the repository.
+    appleTeamId: process.env.APPLE_TEAM_ID,
     supportsTablet: true,
     infoPlist: {
       // Keeps the call going with the screen locked or another app in front.
@@ -19,6 +23,14 @@ const config: ExpoConfig = {
       NSCameraUsageDescription:
         "Hark uses the camera to scan the pairing QR code from `hark pair`.",
       ITSAppUsesNonExemptEncryption: false,
+      // The quick action on the app icon. modules/hark-trigger receives it by its type.
+      UIApplicationShortcutItems: [
+        {
+          UIApplicationShortcutItemType: "start-call",
+          UIApplicationShortcutItemTitle: "Start a call",
+          UIApplicationShortcutItemIconSymbolName: "phone.fill",
+        },
+      ],
     },
   },
   android: {
@@ -60,6 +72,8 @@ const config: ExpoConfig = {
       },
     ],
     "./plugins/with-call-service.js",
+    // The Home Screen widget: a Swift target in targets/widget.
+    "@bacons/apple-targets",
     [
       "expo-build-properties",
       {
