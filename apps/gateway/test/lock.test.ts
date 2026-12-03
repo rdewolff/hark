@@ -64,7 +64,8 @@ describe("gateway.lock", () => {
     writeLock(home, process.ppid, 60_000);
     const started = Date.now();
     const lock = await acquireGatewayLock(home, base, { staleWaitMs: 50 });
-    expect(Date.now() - started).toBeGreaterThanOrEqual(50);
+    // It waited for the second look (timers may fire a millisecond early).
+    expect(Date.now() - started).toBeGreaterThanOrEqual(40);
     lock.release();
   });
 
