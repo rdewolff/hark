@@ -71,7 +71,7 @@ describe("the WSL probe", () => {
       fetchImpl: t3At(),
     });
     expect(calls[0]).toMatchObject({
-      file: "wsl.exe",
+      file: "C:\\Windows\\System32\\wsl.exe",
       args: ["-d", "Ubuntu", "--", "bash", "-l", "-s"],
       input: WSL_PROBE,
     });
@@ -188,7 +188,7 @@ describe("signing in inside WSL", () => {
         "ignored",
       ),
     ).toEqual({
-      file: "wsl.exe",
+      file: "C:\\Windows\\System32\\wsl.exe",
       args: ["-d", "Ubuntu", "--", "bash", "-l", "-s"],
       options: {
         env: {},

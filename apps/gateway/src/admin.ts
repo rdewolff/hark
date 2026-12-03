@@ -225,7 +225,7 @@ export function adminRoutes(deps: AdminDeps): Hono<Env> {
     c.json({
       distros:
         (gateway.options.platform ?? process.platform) === "win32"
-          ? await listWslDistros(gateway.run)
+          ? await listWslDistros(gateway.run, deps.env)
           : [],
     }),
   );

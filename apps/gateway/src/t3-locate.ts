@@ -172,7 +172,7 @@ export function t3Invocation(
       };
     case "wsl":
       return {
-        file: "wsl.exe",
+        file: wslExe(env),
         args: [...(cli.distro ? ["-d", cli.distro] : []), "--", "bash", "-l", "-s"],
         options: {
           env,
@@ -382,6 +382,11 @@ export function parseWslProbe(stdout: string): WslProbe {
   return probe;
 }
 
+/** `wsl.exe` by absolute path, in the Windows system folder. */
+export function wslExe(env: NodeJS.ProcessEnv): string {
+  return win32.join(env.SystemRoot ?? env.windir ?? "C:\\Windows", "System32", "wsl.exe");
+}
+
 function wslArgs(distro: string | null): string[] {
   return [...(distro ? ["-d", distro] : []), "--", "bash", "-l", "-s"];
 }
@@ -401,7 +406,7 @@ export async function locateWsl(options: LocateOptions, distro: string | null): 
   if (distro !== null && !DISTRO_NAME.test(distro)) return target;
   let probe: WslProbe;
   try {
-    const result = await options.run("wsl.exe", wslArgs(distro), {
+    const result = await options.run(wslExe(options.env), wslArgs(distro), {
       input: WSL_PROBE,
       timeoutMs: 30_000,
       env: options.env,
@@ -463,9 +468,10 @@ export function parseWslList(stdout: string): Array<{ name: string; isDefault: b
 
 export async function listWslDistros(
   run: Run,
+  env: NodeJS.ProcessEnv = process.env,
 ): Promise<Array<{ name: string; isDefault: boolean }>> {
   try {
-    const result = await run("wsl.exe", ["--list", "--verbose"], { timeoutMs: 10_000 });
+    const result = await run(wslExe(env), ["--list", "--verbose"], { timeoutMs: 10_000 });
     return result.code === 0 ? parseWslList(result.stdout) : [];
   } catch {
     return [];

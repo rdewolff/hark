@@ -2,6 +2,8 @@
 
 Spec v1.1 · 2026-12-03 · implemented as v0.1.0 (see §0) · working name "Hark" (unofficial, not affiliated with T3 Tools; T3's trademark policy forbids using their name or marks as the product name).
 
+The macOS and Windows app, which runs this gateway inside itself, is specified in [SPEC-DESKTOP.md](SPEC-DESKTOP.md); this document stays the reference for the gateway, the call loop and the clients.
+
 Talk to your T3 Code environment from a browser or a phone. A real-time voice model holds the conversation; every action is executed by T3 Code's own tools. Hark adds no agent logic of its own: it connects a voice session to T3 Code's MCP endpoint and reports back when threads finish.
 
 ---
@@ -19,6 +21,8 @@ Everything in §3 "In v1" is built. What has been verified, and how:
 | Mobile app                                                               | Type-checked, `expo-doctor` clean on versions, and native builds: Android debug and release APKs (Gradle, R8) and an iOS Release simulator build (Xcode 27.2). Two fixes came out of the builds: no `react-native-background-actions` on iOS, and one R8 rule for WebRTC's AV1 decoder. |
 | Prompts                                                                  | Eval cases and runner in `evals/` (dry run passes offline).                                                                                                                                                                                                                             |
 | GPT-Live session                                                         | A call from the web app created a real `gpt-live-1.1` session with the configuration in §5, ran for 27 s, and closed with OpenAI's `session.closed` confirmation.                                                                                                                       |
+
+Since 0.2.0 the gateway also runs inside the desktop app; what that changed in the gateway (trusted requests, admin routes, the vault, the lock, locating T3 Code, renewal) and how it was verified is in [SPEC-DESKTOP.md §0](SPEC-DESKTOP.md#0-status).
 
 Not yet verified: tool calls and spoken announcements inside a real GPT-Live session (open questions 1–5 in §12), the eval runs against the model, and the mobile app running on a device.
 
