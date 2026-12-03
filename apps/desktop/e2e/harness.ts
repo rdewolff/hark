@@ -34,6 +34,16 @@ export async function freePort(): Promise<number> {
   return port;
 }
 
+const SENSITIVE = new Set([
+  "HARK_HOME",
+  "T3CODE_HOME",
+  "T3CODE_CLI_PATH",
+  "OPENAI_API_KEY",
+  "ELECTRON_RUN_AS_NODE",
+  "HARK_LOG",
+  "HARK_TAILSCALE",
+]);
+
 export interface HomeOptions {
   openai: FakeOpenAI;
   t3: FakeT3;
@@ -112,7 +122,13 @@ export async function prepareHome(options: HomeOptions): Promise<PreparedHome> {
       shortcuts: { call: null, mute: null },
     }),
   );
+  // The system's environment (Windows needs SystemRoot, TEMP, APPDATA…), without anything that
+  // could point the app at real data, then the test's own folders.
+  const inherited: Record<string, string> = {};
+  for (const [key, value] of Object.entries(process.env))
+    if (value !== undefined && !SENSITIVE.has(key.toUpperCase())) inherited[key] = value;
   const env: Record<string, string> = {
+    ...inherited,
     HARK_HOME: home,
     T3CODE_HOME: t3Home,
     HARK_E2E: "1",
