@@ -49,6 +49,8 @@ export interface FakeOpenAI {
   createStatus: number;
   /** Status of `GET /v1/models/:id` for a good key. */
   modelStatus: number;
+  /** Answers the client's SDP offer for real (the loopback call test); else a placeholder. */
+  answer?: (offerSdp: string) => Promise<string>;
   autoClose: boolean;
   close: () => Promise<void>;
 }
@@ -104,12 +106,11 @@ export async function startFakeOpenAI(): Promise<FakeOpenAI> {
       }
       const id = `live_${++counter}`;
       fake.sessions.push({ id, body, headers: request.headers });
-      response.writeHead(201, { "content-type": "application/json" }).end(
-        JSON.stringify({
-          session: { id },
-          transport: { type: "webrtc", sdp: `answer-for-${id}` },
-        }),
-      );
+      const offer = (body.transport as { sdp?: string } | undefined)?.sdp ?? "";
+      const sdp = fake.answer ? await fake.answer(offer) : `answer-for-${id}`;
+      response
+        .writeHead(201, { "content-type": "application/json" })
+        .end(JSON.stringify({ session: { id }, transport: { type: "webrtc", sdp } }));
       return;
     }
     response.writeHead(404).end();

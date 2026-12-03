@@ -171,6 +171,8 @@ export function closeMessage(reason: string, audience: Audience): string | undef
   return CLOSE_MESSAGES[reason];
 }
 
+export const MICROPHONE_LOST = "The microphone was disconnected. Plug it back in, or hang up.";
+
 export interface CallHooks {
   /** Runs before the microphone opens (mobile: audio routing, background service). */
   beforeStart?: () => Promise<void> | void;
@@ -210,6 +212,10 @@ export function useCall(gateway: GatewayState, rtc: Rtc, hooks: CallHooks = {}) 
       callRef.current = await startCall(api, rtc, (event) => {
         if (event.type === "caption") {
           setCaptions((current) => nextCaptions(current, event));
+          return;
+        }
+        if (event.type === "notice") {
+          notify("warning", MICROPHONE_LOST);
           return;
         }
         setPhase(event.phase);

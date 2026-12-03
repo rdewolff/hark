@@ -9,6 +9,8 @@ import type { DesktopPrefs, MicrophoneStatus, UpdateState } from "@hark/core/des
 import { defaultRun, harkHome, log, VERSION, writeFileAtomic } from "@hark/gateway/lib";
 
 import { Boot } from "./boot.ts";
+import { CallTracker } from "./calls.ts";
+import { SleepBlocker } from "./power.ts";
 import { registerBridge } from "./ipc.ts";
 import { logFileSink } from "./logfile.ts";
 import { applyPatch, PrefsStore } from "./prefs.ts";
@@ -48,6 +50,18 @@ if (selfTest || e2e) {
 }
 
 let window: BrowserWindow | undefined;
+/** The running pieces, for the tray, the shortcuts and the end-to-end tests. */
+let shell_:
+  | {
+      boot: Boot;
+      calls: CallTracker;
+      sleep: SleepBlocker;
+      command: (name: "start" | "hang-up" | "toggle-mute") => void;
+      window: BrowserWindow;
+    }
+  | undefined;
+// The end-to-end tests reach the running pieces through the main process.
+if (e2e) (globalThis as { harkShell?: () => typeof shell_ }).harkShell = () => shell_;
 let quitting = false;
 let stopped = false;
 
@@ -97,7 +111,12 @@ async function start(): Promise<void> {
 
   handleScheme(() => boot.app());
   lockDownSession();
+  const calls = new CallTracker();
+  const sleep = new SleepBlocker();
+  calls.onChange(() => sleep.set(calls.inCall));
+  boot.onChange(() => calls.attach(boot.running?.gateway));
   await boot.start();
+  calls.attach(boot.running?.gateway);
 
   const hidden =
     selfTest ||
@@ -131,7 +150,7 @@ async function start(): Promise<void> {
       retry: () => boot.retry(),
       replaceOther: () => boot.replaceOther(),
     },
-    callReport: () => {},
+    callReport: (state) => calls.report(state),
     microphone: {
       status: () => microphoneStatus(),
       request: async () => {
@@ -172,6 +191,13 @@ async function start(): Promise<void> {
   });
 
   log.info("loading the window");
+  /** Sends a call command to the page; a call started from outside always shows the window. */
+  const command = (name: "start" | "hang-up" | "toggle-mute") => {
+    if (name === "start") showWindow(window);
+    window?.webContents.send("hark:call.command", name);
+  };
+  shell_ = { boot, calls, sleep, command, window };
+
   await window.loadURL(`${ORIGIN}/`);
   log.info("window loaded");
 

@@ -360,6 +360,58 @@ describe("startCall", () => {
     expect(fake.peer.close).toHaveBeenCalled();
   });
 
+  it("replaces a microphone that goes away, once, without renegotiating", async () => {
+    const fake = fakeRtc();
+    let ended: (() => void) | undefined;
+    const lost = {
+      kind: "audio",
+      enabled: true,
+      stop: vi.fn(),
+      addEventListener: (_type: string, listener: () => void) => (ended = listener),
+    };
+    const replacement = { kind: "audio", enabled: true, stop: vi.fn() };
+    const replaceTrack = vi.fn(async () => {});
+    let opened = 0;
+    fake.rtc.getUserMedia = async () => {
+      opened += 1;
+      const track = opened === 1 ? lost : replacement;
+      return { getTracks: () => [track], getAudioTracks: () => [track] };
+    };
+    fake.peer.addTrack = vi.fn(() => ({ replaceTrack }));
+    const events: CallEvent[] = [];
+    const call = await startCall(fakeApi(), fake.rtc, (e) => events.push(e));
+    call.mute(true);
+    ended!();
+    await vi.waitFor(() => expect(replaceTrack).toHaveBeenCalledWith(replacement));
+    expect(replacement.enabled).toBe(false);
+    expect(events.some((e) => e.type === "notice")).toBe(false);
+  });
+
+  it("says so when the microphone cannot be replaced", async () => {
+    const fake = fakeRtc();
+    let ended: (() => void) | undefined;
+    const lost = {
+      kind: "audio",
+      enabled: true,
+      stop: vi.fn(),
+      addEventListener: (_type: string, listener: () => void) => (ended = listener),
+    };
+    let opened = 0;
+    fake.rtc.getUserMedia = async () => {
+      opened += 1;
+      if (opened > 1) throw Object.assign(new Error("none"), { name: "NotFoundError" });
+      return { getTracks: () => [lost], getAudioTracks: () => [lost] };
+    };
+    fake.peer.addTrack = vi.fn(() => ({ replaceTrack: vi.fn() }));
+    const events: CallEvent[] = [];
+    const call = await startCall(fakeApi(), fake.rtc, (e) => events.push(e));
+    ended!();
+    await vi.waitFor(() =>
+      expect(events).toContainEqual({ type: "notice", code: "microphone_lost" }),
+    );
+    expect(call.phase).not.toBe("closed");
+  });
+
   it("reports a blocked microphone", async () => {
     await expect(
       startCall(fakeApi(), fakeRtc({ denied: true }).rtc, () => {}),

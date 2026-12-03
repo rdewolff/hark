@@ -111,7 +111,7 @@ export function Workspace({
   desktop?: DesktopChrome;
 }) {
   const gateway = useGateway(api, { onUnauthorized: onUnpair ?? noop, app: Boolean(chrome) });
-  const call = useBrowserCall(gateway);
+  const call = useBrowserCall(gateway, chrome ? desktop : null);
   const { inCall, toggleMute, hangUp } = call;
 
   useEffect(() => {
