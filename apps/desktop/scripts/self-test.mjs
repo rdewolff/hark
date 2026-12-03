@@ -7,7 +7,7 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const asNode = process.argv.includes("--as-node");
@@ -15,7 +15,10 @@ const executable = process.argv.slice(2).find((arg) => !arg.startsWith("--"));
 const out = join(mkdtempSync(join(tmpdir(), "hark-self-test-out-")), "result.json");
 const [file, args] = executable
   ? [executable, []]
-  : [createRequire(import.meta.url)("electron"), [fileURLToPath(new URL("..", import.meta.url))]];
+  : [
+      createRequire(import.meta.url)("electron"),
+      [resolve(fileURLToPath(new URL("..", import.meta.url)))],
+    ];
 
 const env = { ...process.env };
 // Never the real setup: the self-test makes its own temporary home.

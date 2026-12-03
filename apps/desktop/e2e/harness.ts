@@ -8,7 +8,7 @@ import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { _electron, type ElectronApplication, type Page } from "playwright-core";
 
@@ -23,7 +23,8 @@ import {
 
 export { type FakeOpenAI, type FakeT3, startFakeOpenAI, startFakeT3, TOKEN };
 
-const appDir = fileURLToPath(new URL("..", import.meta.url));
+// No trailing separator: on Windows `"C:\app\"` would escape its own closing quote.
+const appDir = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const electronPath = createRequire(import.meta.url)("electron") as unknown as string;
 
 export async function freePort(): Promise<number> {
