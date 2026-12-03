@@ -1,4 +1,7 @@
-import type { GatewaySnapshot } from "@hark/core/wire";
+import { randomBytes } from "node:crypto";
+import type { GatewayHost, GatewaySnapshot, NoticeCode } from "@hark/core/wire";
+
+import { describeNotice } from "@hark/core/messages";
 
 import { CallSession, type CallDeps, type LiveInputMessage } from "./call.ts";
 import { Hub } from "./hub.ts";
@@ -44,6 +47,8 @@ export class GatewayError extends Error {
 
 export interface GatewayOptions {
   config: Config;
+  /** Who runs the gateway: `hark serve` ("cli", the default) or the desktop app ("app"). */
+  host?: GatewayHost;
   home?: string;
   env?: NodeJS.ProcessEnv;
   persist?: boolean;
@@ -75,9 +80,13 @@ export class Gateway {
   private authNoticeAt = 0;
   private readonly env: NodeJS.ProcessEnv;
   readonly options: GatewayOptions;
+  readonly host: GatewayHost;
+  /** A random id, also in `GET /v1/health`: answers "is the gateway at this address me?". */
+  readonly instance = randomBytes(8).toString("hex");
 
   constructor(options: GatewayOptions) {
     this.options = options;
+    this.host = options.host ?? "cli";
     const home = options.home ?? harkHome(options.env);
     this.env = options.env ?? process.env;
     this.store = new StateStore(home, { persist: options.persist ?? true });
@@ -141,18 +150,27 @@ export class Gateway {
       const days = Math.max(1, Math.round(left / 86_400_000));
       const text = `The T3 Code sign-in expires in ${days} day${days === 1 ? "" : "s"}. Run \`hark login\` on the host to renew it.`;
       log.warn(text);
-      this.hub.emit({ type: "notice", level: "warning", text });
+      this.notice("warning", "t3_expiring", text);
     }
   }
 
   private authExpired(): void {
     if (Date.now() - this.authNoticeAt < 60_000) return;
     this.authNoticeAt = Date.now();
-    this.hub.emit({
-      type: "notice",
-      level: "error",
-      text: "T3 Code sign-in expired. Run `hark login` on the host.",
-    });
+    this.notice(
+      "error",
+      "t3_auth_expired",
+      "T3 Code sign-in expired. Run `hark login` on the host.",
+    );
+  }
+
+  /**
+   * Broadcasts a notice with a code, so each client can word it for its reader. The text is for
+   * clients that do not know the code: today's under `hark serve`, the remote wording in the app.
+   */
+  notice(level: "info" | "warning" | "error", code: NoticeCode, cliText: string): void {
+    const text = this.host === "cli" ? cliText : describeNotice(code, "app-remote", cliText);
+    this.hub.emit({ type: "notice", level, text, code });
   }
 
   private openaiKey(): string {
@@ -193,6 +211,7 @@ export class Gateway {
       .reduce((sum, entry) => sum + entry.seconds, 0);
     return {
       version: VERSION,
+      host: this.host,
       environment: {
         origin: this.config.t3Origin ?? grant?.origin ?? discoverT3Origin(this.env),
         signedIn: grant !== null && Date.parse(grant.expiresAt) > Date.now(),

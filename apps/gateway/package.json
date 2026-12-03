@@ -30,6 +30,9 @@
     "dist"
   ],
   "type": "module",
+  "exports": {
+    "./lib": "./src/lib.ts"
+  },
   "scripts": {
     "build": "tsdown && node scripts/copy-web.mjs",
     "dev": "node --watch --experimental-strip-types src/cli.ts serve",

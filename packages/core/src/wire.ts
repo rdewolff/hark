@@ -34,11 +34,30 @@ export type HubEvent =
       reason?: string;
       seconds?: number;
     }
-  | { type: "notice"; level: "info" | "warning" | "error"; text: string }
+  | {
+      type: "notice";
+      level: "info" | "warning" | "error";
+      text: string;
+      /** Lets a client word the notice for its reader (`describeNotice`); `text` is the fallback. */
+      code?: NoticeCode;
+    }
   | { type: "inbox"; inbox: InboxItem[] };
+
+/** Codes a notice may carry. */
+export type NoticeCode =
+  | "t3_auth_expired"
+  | "t3_expiring"
+  | "t3_renewal_failed"
+  | "openai_auth"
+  | "secret_unreadable"
+  | "microphone_lost";
+
+/** Who runs the gateway: `hark serve` ("cli") or the desktop app ("app"). */
+export type GatewayHost = "app" | "cli";
 
 export interface GatewaySnapshot {
   version: string;
+  host: GatewayHost;
   environment: {
     origin: string | null;
     signedIn: boolean;
@@ -69,8 +88,123 @@ export type ErrorCode =
   | "internal"
   | "network"
   | "microphone_denied"
-  | "webrtc";
+  | "webrtc"
+  | "gateway_down"
+  | "keychain_failed"
+  | "no_public_url"
+  | "t3_not_installed"
+  | "t3_not_running"
+  | "t3_too_old"
+  | "t3_cli_missing"
+  | "t3_cli_failed"
+  | "t3_wrong_code_kind"
+  | "t3_refused"
+  | "openai_key_rejected"
+  | "openai_model_unavailable"
+  | "tailscale_permission_denied"
+  | "tailscale_not_logged_in"
+  | "tailscale_failed";
 
 export interface ErrorBody {
   error: { code: ErrorCode; message: string };
+}
+
+// ---------------------------------------------------------------------------
+// Admin API (`/v1/admin/*`): answered only to the desktop app's own window.
+
+export type ListenError = "in_use" | "denied" | null;
+
+export interface T3TargetStatus {
+  /** "native", "wsl:Ubuntu", "wsl:default" */
+  id: string;
+  kind: "native" | "wsl";
+  /** "This computer", "WSL (Ubuntu)" */
+  label: string;
+  running: boolean;
+  serverVersion: string | null;
+  /** The numeric x.y.z of serverVersion is at least 0.1.13. */
+  supported: boolean;
+  /** A `t3` command was found for it, so Hark can sign in without a code. */
+  selfSignIn: boolean;
+}
+
+export type SecretName = "openaiApiKey" | "t3";
+
+export interface AdminStatus {
+  version: string;
+  home: string;
+  listen: { address: string; ok: boolean; error: ListenError };
+  t3: {
+    targets: T3TargetStatus[];
+    selected: string | null;
+    /** The T3 home folder exists. */
+    installed: boolean;
+    signedIn: boolean;
+    access: string | null;
+    expiresAt: string | null;
+    /** Hark renews the sign-in by itself. */
+    renews: boolean;
+  };
+  /** source: "app" = the vault; "file" = credentials.json (no sealer); "env" = OPENAI_API_KEY. */
+  openai: { configured: boolean; source: "app" | "file" | "env" | null; hint: string | null };
+  secrets: {
+    store: "keychain" | "file";
+    unreadable: SecretName[];
+    cliCopy: { openaiApiKey: boolean; t3: boolean };
+    /** What the command line's own copy holds, for the "Existing setup" screen. */
+    cliCopyDetail: {
+      openaiHint: string | null;
+      t3: { access: string | null; expiresAt: string } | null;
+    };
+  };
+  phone: { publicUrl: string | null; devices: number };
+}
+
+export interface DeviceInfo {
+  id: string;
+  name: string;
+  createdAt: string;
+  lastSeenAt: string | null;
+}
+
+export interface PairingCodeResult {
+  code: string;
+  expiresAt: string;
+  url: string;
+  qrSvg: string;
+}
+
+/** The `config.json` keys Settings edits. */
+export interface AdminConfig {
+  announce: "mine" | "all";
+  history: boolean;
+  limits: { maxCallMinutes: number; standbyCloseMinutes: number };
+  listen: string;
+  publicUrl: string | null;
+  t3Home: string | null;
+  t3Target: string | null;
+}
+
+export interface DoctorCheck {
+  id: string;
+  level: "pass" | "warn" | "fail";
+  text: string;
+}
+
+export interface DoctorResult {
+  ok: boolean;
+  checks: DoctorCheck[];
+}
+
+export interface RemoteStatus {
+  publicUrl: string | null;
+  /** GET <publicUrl>/v1/health returned this gateway's instance id. */
+  reachable: boolean | null;
+  tailscale: {
+    state: "missing" | "stopped" | "no_https" | "ready" | "serving";
+    /** https://<name>:<port> that Serve gives or would give. */
+    url: string | null;
+    /** The command the app would run, shown before running it. */
+    command: string | null;
+  };
 }

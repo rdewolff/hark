@@ -9,7 +9,7 @@ import { authenticate, RateLimit, redeemPairingCode } from "./devices.ts";
 import { type Gateway, GatewayError } from "./gateway.ts";
 import type { HubEvent } from "./hub.ts";
 import { log } from "./log.ts";
-import type { Device } from "./state.ts";
+import { type Device, VERSION } from "./state.ts";
 
 export interface AppOptions {
   /** Directory of the built web app; omitted in tests. */
@@ -19,7 +19,7 @@ export interface AppOptions {
   heartbeatMs?: number;
 }
 
-type Env = { Variables: { device: Device } };
+export type Env = { Variables: { device: Device } };
 
 const SECURITY_HEADERS: Record<string, string> = {
   "x-content-type-options": "nosniff",
@@ -89,7 +89,9 @@ export function createApp(gateway: Gateway, options: AppOptions = {}): Hono<Env>
     }),
   );
 
-  app.get("/v1/health", (c) => c.json({ ok: true, version: gateway.snapshot().version }));
+  app.get("/v1/health", (c) =>
+    c.json({ ok: true, version: VERSION, host: gateway.host, instance: gateway.instance }),
+  );
 
   app.post("/v1/pair", async (c) => {
     if (pairFailures.blocked())
@@ -192,7 +194,12 @@ export function createApp(gateway: Gateway, options: AppOptions = {}): Hono<Env>
 
   app.all("/v1/*", (c) => c.json(errorBody("not_found", "No such route."), 404));
 
-  const webRoot = options.webRoot;
+  mountWeb(app, options.webRoot);
+  return app;
+}
+
+/** Serves the built web app with its CSP and SPA fallback; without one, a plain status line. */
+export function mountWeb<E extends Env>(app: Hono<E>, webRoot: string | undefined): void {
   if (webRoot && existsSync(join(webRoot, "index.html"))) {
     const index = readFileSync(join(webRoot, "index.html"), "utf8");
     app.use(
@@ -214,5 +221,22 @@ export function createApp(gateway: Gateway, options: AppOptions = {}): Hono<Env>
       c.text("Hark gateway is running. The web app was not built (pnpm build).", 200),
     );
   }
+}
+
+/**
+ * The web app with no gateway behind it: every API route answers `503 gateway_down`. The desktop
+ * app serves this while its gateway is blocked, so the page can load and say why.
+ */
+export function createStaticApp(webRoot: string | undefined): Hono<Env> {
+  const app = new Hono<Env>();
+  app.use("*", async (c, next) => {
+    await next();
+    for (const [key, value] of Object.entries(SECURITY_HEADERS)) c.header(key, value);
+  });
+  app.all("/v1/*", (c) => {
+    c.header("cache-control", "no-store");
+    return c.json(errorBody("gateway_down", "Hark isn't running its gateway right now."), 503);
+  });
+  mountWeb(app, webRoot);
   return app;
 }
