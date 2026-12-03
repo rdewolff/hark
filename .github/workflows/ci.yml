@@ -58,7 +58,9 @@ jobs:
       - name: Self-test, unpackaged
         run: pnpm --filter @hark/desktop self-test
       - name: End-to-end tests (Playwright, unpackaged)
-        run: pnpm --filter @hark/desktop e2e
+        env:
+          DEBUG: pw:browser
+        run: pnpm --filter @hark/desktop e2e --bail=1
       - name: Package, unsigned (macOS, universal)
         if: runner.os == 'macOS'
         env:

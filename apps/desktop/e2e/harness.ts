@@ -134,9 +134,10 @@ export async function prepareHome(options: HomeOptions): Promise<PreparedHome> {
     HARK_E2E: "1",
     // Never this machine's Tailscale: its state is only read in person.
     HARK_TAILSCALE: "none",
-    HOME: dir,
-    USERPROFILE: dir,
-    PATH: process.env.PATH ?? "",
+    // macOS: a home of its own, so nothing under the real ~ (a `t3` in ~/.local/bin) is found.
+    // Windows keeps its profile (Chromium needs it), and PATH stays as inherited: Windows names it
+    // `Path`, and a second spelling would collide in the environment block.
+    ...(process.platform === "win32" ? {} : { HOME: dir }),
   };
   if (options.t3Cli) env.T3CODE_CLI_PATH = fakeT3Script(dir, options.t3);
   return { dir, home, t3Home, port, env };
