@@ -1,0 +1,214 @@
+// Hark for macOS and Windows: the gateway in the main process, the web app in one window served
+// through the `hark-app://` scheme, a tray icon, shortcuts and updates (SPEC-DESKTOP.md).
+import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { app, type BrowserWindow, shell, systemPreferences } from "electron";
+import type { DesktopPrefs, MicrophoneStatus, UpdateState } from "@hark/core/desktop";
+import { defaultRun, harkHome, log, VERSION, writeFileAtomic } from "@hark/gateway/lib";
+
+import { Boot } from "./boot.ts";
+import { registerBridge } from "./ipc.ts";
+import { logFileSink } from "./logfile.ts";
+import { applyPatch, PrefsStore } from "./prefs.ts";
+import { handleScheme, registerScheme } from "./protocol.ts";
+import { ORIGIN } from "./request.ts";
+import { safeStorageSealer } from "./sealer.ts";
+import { runSelfTest } from "./selftest.ts";
+import { createWindow, lockDownSession, openOutside, showWindow } from "./window.ts";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const argv = process.argv;
+const selfTest = argv.includes("--self-test");
+/** End-to-end tests: Chromium's fake capture device, never a keychain. Ignored when packaged. */
+const e2e = process.env.HARK_E2E === "1" && !app.isPackaged;
+
+// A packaged Windows app may have no stdout or stderr; writes to them must never throw.
+process.stdout.on("error", () => {});
+process.stderr.on("error", () => {});
+
+// --- Before `ready`, synchronously and in this order --------------------------------------------
+app.setName("Hark");
+if (selfTest) {
+  // A throwaway Hark home, and no T3 Code: the self-test checks the app, not this machine's setup.
+  process.env.HARK_HOME = mkdtempSync(join(tmpdir(), "hark-self-test-"));
+  process.env.T3CODE_HOME = join(process.env.HARK_HOME, "no-t3");
+  setTimeout(() => {
+    process.stdout.write(`${JSON.stringify({ ok: false, error: "timed out" })}\n`);
+    app.exit(2);
+  }, 120_000).unref();
+}
+// A second instance with its own home (tests, a second profile) never collides with the real one.
+if (process.env.HARK_HOME) app.setPath("userData", join(process.env.HARK_HOME, "desktop-profile"));
+registerScheme();
+if (selfTest || e2e) {
+  app.commandLine.appendSwitch("use-fake-device-for-media-stream");
+  app.commandLine.appendSwitch("use-fake-ui-for-media-stream");
+}
+
+let window: BrowserWindow | undefined;
+let quitting = false;
+let stopped = false;
+
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  app.on("second-instance", () => showWindow(window));
+  if (process.platform === "win32") app.setAppUserModelId("dev.hark.desktop");
+  // Never `await` this at top level: Electron holds `ready` until the entry module has evaluated.
+  app.whenReady().then(start, (error: unknown) => {
+    console.error(error);
+    app.exit(1);
+  });
+}
+
+async function start(): Promise<void> {
+  const env = process.env;
+  const home = harkHome(env);
+  const toFile = logFileSink(home);
+  log.setSink(
+    app.isPackaged
+      ? toFile
+      : (line) => {
+          toFile(line);
+          process.stderr.write(line);
+        },
+  );
+  log.info(`Hark ${VERSION} (Electron ${process.versions.electron}) for ${home}`);
+  if (selfTest || e2e) app.dock?.hide();
+
+  const prefs = new PrefsStore(home);
+  // Development runs, the self-test and the end-to-end tests never touch the keychain.
+  const sealer = app.isPackaged && !selfTest ? safeStorageSealer() : undefined;
+  const webRoot = join(app.getAppPath(), "dist", "web");
+  const boot = new Boot({
+    home,
+    env,
+    defaultHome: !env.HARK_HOME,
+    sealer,
+    webRoot,
+    run: defaultRun,
+    platform: process.platform,
+    ...(selfTest ? { override: { listen: "127.0.0.1:0" } } : {}),
+  });
+  process.on("uncaughtException", (error) => void boot.crashed(error));
+  process.on("unhandledRejection", (error) => void boot.crashed(error));
+
+  handleScheme(() => boot.app());
+  lockDownSession();
+  await boot.start();
+
+  const hidden =
+    selfTest ||
+    argv.includes("--hidden") ||
+    (process.platform === "darwin" && app.getLoginItemSettings().wasOpenedAtLogin === true);
+  window = createWindow({
+    prefs,
+    preload: join(here, "preload.cjs"),
+    hidden,
+    devTools: !app.isPackaged,
+    args: [`--hark-version=${app.getVersion()}`],
+    quitting: () => quitting,
+    onFirstHide: () => {},
+  });
+
+  const shortcutsActive = { call: false, mute: false };
+  const prefsView = (): DesktopPrefs => {
+    const value = prefs.get();
+    return {
+      setupCompleted: value.setupCompleted,
+      launchAtLogin: value.launchAtLogin,
+      shortcuts: { ...value.shortcuts },
+      shortcutsActive: { ...shortcutsActive },
+    };
+  };
+  const updates = (): UpdateState => ({ status: "off" });
+
+  registerBridge({
+    boot: {
+      get: () => boot.state,
+      retry: () => boot.retry(),
+      replaceOther: () => boot.replaceOther(),
+    },
+    callReport: () => {},
+    microphone: {
+      status: () => microphoneStatus(),
+      request: async () => {
+        if (process.platform === "darwin" && !e2e && microphoneStatus() === "not-determined")
+          await systemPreferences.askForMediaAccess("microphone");
+        return microphoneStatus();
+      },
+      openSystemSettings: async () => {
+        await shell.openExternal(
+          process.platform === "darwin"
+            ? "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+            : "ms-settings:privacy-microphone",
+        );
+      },
+    },
+    prefs: {
+      get: prefsView,
+      set: (patch) => {
+        prefs.update((current) => applyPatch(current, patch));
+        return prefsView();
+      },
+    },
+    updates: { get: updates, check: async () => updates(), install: async () => {} },
+    app: {
+      relaunch: () => {
+        app.relaunch();
+        app.quit();
+      },
+      showLog: () => shell.showItemInFolder(join(home, "hark.log")),
+      openConfigFile: async () => {
+        const path = join(home, "config.json");
+        if (!existsSync(path)) writeFileAtomic(path, "{}\n");
+        await shell.openPath(path);
+      },
+      openExternal: (url) => openOutside(url),
+      quit: () => app.quit(),
+    },
+  });
+
+  log.info("loading the window");
+  await window.loadURL(`${ORIGIN}/`);
+  log.info("window loaded");
+
+  if (selfTest) {
+    const result = await runSelfTest(window);
+    const text = JSON.stringify(result, null, 2);
+    process.stdout.write(`${text}\n`);
+    const out = argv.find((arg) => arg.startsWith("--self-test-out="));
+    if (out) writeFileSync(out.slice("--self-test-out=".length), `${text}\n`);
+    await boot.stop();
+    stopped = true;
+    app.exit(result.ok ? 0 : 1);
+    return;
+  }
+
+  // Quit: end the call, flush state, close the listener, release the lock; at most 5 seconds.
+  app.on("before-quit", (event) => {
+    quitting = true;
+    if (stopped) return;
+    event.preventDefault();
+    const cap = new Promise((resolve) => setTimeout(resolve, 5_000));
+    void Promise.race([boot.stop(), cap]).finally(() => {
+      stopped = true;
+      app.quit();
+    });
+  });
+  app.on("activate", () => showWindow(window));
+  app.on("window-all-closed", () => {
+    // The window is only ever hidden; nothing to do.
+  });
+}
+
+function microphoneStatus(): MicrophoneStatus {
+  if (e2e) return "granted";
+  try {
+    return systemPreferences.getMediaAccessStatus("microphone") as MicrophoneStatus;
+  } catch {
+    return "unknown";
+  }
+}

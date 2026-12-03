@@ -294,6 +294,14 @@ export async function startFakeT3(): Promise<FakeT3> {
       });
       return;
     }
+    // For a `t3` stub in another process: mints a code this fake accepts, as `t3` would print it.
+    if (request.method === "POST" && url.pathname === "/test/pairing-code") {
+      const n = fake.signIn.codes.size + fake.signIn.approvals.length + 1;
+      const credential = `T3STUB${String(n).padStart(6, "0")}`;
+      fake.signIn.codes.add(credential);
+      sendJson(response, 200, { id: `cred-${n}`, credential, scopes: [] });
+      return;
+    }
     if (request.method === "POST" && url.pathname === "/oauth/mcp/register") {
       await readBody(request);
       sendJson(response, 201, { client_id: `client-${fake.signIn.issued.length + 1}` });

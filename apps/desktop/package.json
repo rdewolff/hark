@@ -1,0 +1,33 @@
+{
+  "name": "@hark/desktop",
+  "version": "0.2.0",
+  "private": true,
+  "description": "Hark for macOS and Windows: the gateway with a window, a tray icon and an installer.",
+  "homepage": "https://github.com/rdewolff/hark#readme",
+  "license": "MIT",
+  "author": "Romain de Wolff",
+  "type": "module",
+  "main": "dist/main.mjs",
+  "scripts": {
+    "build": "tsdown && node scripts/copy-web.mjs",
+    "dev": "pnpm build && electron .",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "e2e": "vitest run --config vitest.e2e.config.ts",
+    "pack": "electron-builder --dir --config electron-builder.config.ts",
+    "dist": "electron-builder --config electron-builder.config.ts",
+    "self-test": "node scripts/self-test.mjs"
+  },
+  "devDependencies": {
+    "@hark/core": "workspace:*",
+    "@hark/gateway": "workspace:*",
+    "@types/node": "26.6.11",
+    "electron": "45.6.0",
+    "electron-builder": "26.18.0",
+    "electron-updater": "6.8.11",
+    "playwright-core": "1.65.2",
+    "tsdown": "0.23.8",
+    "typescript": "7.0.2",
+    "vitest": "5.1.2"
+  }
+}

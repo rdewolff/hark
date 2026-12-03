@@ -35,7 +35,7 @@ jobs:
       matrix:
         os: [macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v5
       - uses: pnpm/action-setup@v4
@@ -43,6 +43,19 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
+      - name: Cache Electron's download
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/Library/Caches/electron
+            ~/AppData/Local/electron/Cache
+          key: electron-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
       - run: pnpm install --frozen-lockfile
-      - name: Tests (gateway logic, the t3.cmd runner on Windows)
+      - name: Tests (gateway logic; the t3.cmd runner through cmd.exe on Windows)
         run: pnpm test
+      - name: Build
+        run: pnpm build:desktop
+      - name: Self-test, unpackaged
+        run: pnpm --filter @hark/desktop self-test
+      - name: End-to-end tests (Playwright, unpackaged)
+        run: pnpm --filter @hark/desktop e2e

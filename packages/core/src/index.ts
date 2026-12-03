@@ -9,6 +9,7 @@ export {
   parseSseChunk,
 } from "./api.ts";
 export type { Audience, ClientOptions } from "./api.ts";
+export { HarkAdmin } from "./admin.ts";
 export { CallStateMachine, smooth, startCall } from "./call.ts";
 export type {
   Call,
@@ -44,3 +45,12 @@ export type {
   InboxItem,
   ThreadCard,
 } from "./wire.ts";
+export type {
+  BootState,
+  CallCommand,
+  DesktopBridge,
+  DesktopPrefs,
+  DesktopView,
+  MicrophoneStatus,
+  UpdateState,
+} from "./desktop.ts";
