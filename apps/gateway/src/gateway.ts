@@ -1,0 +1,373 @@
+import type { GatewaySnapshot } from "@hark/core/wire";
+
+import { CallSession, type CallDeps, type LiveInputMessage } from "./call.ts";
+import { Hub } from "./hub.ts";
+import { LiveError, safetyIdentifier } from "./live.ts";
+import { log } from "./log.ts";
+import { Milestones } from "./milestones.ts";
+import {
+  type Config,
+  CredentialStore,
+  discoverT3Origin,
+  harkHome,
+  StateStore,
+  VERSION,
+} from "./state.ts";
+import { T3AuthError, T3Client, T3UnreachableError } from "./t3.ts";
+import { Threads } from "./threads.ts";
+import { backendTools, toolPolicy, truncate } from "./tools.ts";
+
+export type GatewayErrorCode =
+  | "openai_auth"
+  | "openai_quota"
+  | "live_rejected"
+  | "t3_unreachable"
+  | "t3_auth_expired"
+  | "not_found"
+  | "call_ending"
+  | "bad_request";
+
+export class GatewayError extends Error {
+  override readonly name = "GatewayError";
+  readonly code: GatewayErrorCode;
+  readonly status: 400 | 401 | 404 | 409 | 502 | 503;
+  constructor(
+    code: GatewayErrorCode,
+    message: string,
+    status: 400 | 401 | 404 | 409 | 502 | 503 = 502,
+  ) {
+    super(message);
+    this.code = code;
+    this.status = status;
+  }
+}
+
+export interface GatewayOptions {
+  config: Config;
+  home?: string;
+  env?: NodeJS.ProcessEnv;
+  persist?: boolean;
+  fetchImpl?: typeof fetch;
+  /** Test hook: replaces call timings. */
+  callTiming?: CallDeps["timing"];
+}
+
+export type { GatewaySnapshot } from "@hark/core/wire";
+
+const SEED_TURNS = 20;
+const SEED_SUMMARY_CHARS = 1_500;
+const EXPIRY_WARNING_MS = 7 * 86_400_000;
+
+/** Everything `hark serve` holds: credentials, state, the milestone follower, and at most one call. */
+export class Gateway {
+  readonly hub = new Hub();
+  readonly store: StateStore;
+  readonly credentials: CredentialStore;
+  readonly threads: Threads;
+  readonly milestones: Milestones;
+  private call: CallSession | undefined;
+  /** The device that started the open call; its revocation ends the call. */
+  private callDevice: string | undefined;
+  /** Call setups run one at a time, so two quick taps cannot leave a call running unseen. */
+  private setup: Promise<unknown> = Promise.resolve();
+  private revocationTimer: ReturnType<typeof setInterval> | undefined;
+  private client: { key: string; client: T3Client } | undefined;
+  private authNoticeAt = 0;
+  private readonly env: NodeJS.ProcessEnv;
+  readonly options: GatewayOptions;
+
+  constructor(options: GatewayOptions) {
+    this.options = options;
+    const home = options.home ?? harkHome(options.env);
+    this.env = options.env ?? process.env;
+    this.store = new StateStore(home, { persist: options.persist ?? true });
+    this.credentials = new CredentialStore(home);
+    this.threads = new Threads(this.store, this.hub, () => this.t3());
+    this.milestones = new Milestones({
+      store: this.store,
+      threads: this.threads,
+      t3: () => this.t3(),
+      announce: options.config.announce,
+      deliver: (text) => this.deliver(text),
+      onAuthExpired: () => this.authExpired(),
+    });
+    this.hub.subscribe((event) => {
+      if (event.type === "threads") this.call?.recheckStandby();
+    });
+  }
+
+  get config(): Config {
+    return this.options.config;
+  }
+
+  /** The T3 client for the current credentials; rebuilt after `hark login` writes new ones. */
+  t3(): T3Client {
+    const grant = this.credentials.read().t3;
+    if (!grant) throw new T3AuthError("Hark is not signed in to T3 Code. Run `hark login`.");
+    if (Date.parse(grant.expiresAt) <= Date.now())
+      throw new T3AuthError("The T3 Code sign-in expired. Run `hark login`.");
+    const origin = this.config.t3Origin ?? grant.origin ?? discoverT3Origin(this.env);
+    if (!origin)
+      throw new T3UnreachableError("No T3 Code server found. Start T3 Code or set t3Origin.");
+    const key = `${origin} ${grant.accessToken}`;
+    if (this.client?.key !== key) {
+      this.client = {
+        key,
+        client: new T3Client(origin, grant.accessToken, this.options.fetchImpl),
+      };
+    }
+    return this.client.client;
+  }
+
+  start(): void {
+    this.milestones.start();
+    this.revocationTimer = setInterval(() => this.endRevokedCall(), 15_000);
+    this.revocationTimer.unref();
+    this.checkExpiry();
+  }
+
+  async stop(): Promise<void> {
+    this.milestones.stop();
+    clearInterval(this.revocationTimer);
+    await this.call?.close("shutdown");
+    this.store.flush();
+  }
+
+  private checkExpiry(): void {
+    const grant = this.credentials.read().t3;
+    if (!grant) return;
+    const left = Date.parse(grant.expiresAt) - Date.now();
+    if (left > 0 && left < EXPIRY_WARNING_MS) {
+      const days = Math.max(1, Math.round(left / 86_400_000));
+      const text = `The T3 Code sign-in expires in ${days} day${days === 1 ? "" : "s"}. Run \`hark login\` on the host to renew it.`;
+      log.warn(text);
+      this.hub.emit({ type: "notice", level: "warning", text });
+    }
+  }
+
+  private authExpired(): void {
+    if (Date.now() - this.authNoticeAt < 60_000) return;
+    this.authNoticeAt = Date.now();
+    this.hub.emit({
+      type: "notice",
+      level: "error",
+      text: "T3 Code sign-in expired. Run `hark login` on the host.",
+    });
+  }
+
+  private openaiKey(): string {
+    const key = this.env.OPENAI_API_KEY ?? this.credentials.read().openaiApiKey;
+    if (!key)
+      throw new GatewayError(
+        "openai_auth",
+        "No OpenAI API key. Set OPENAI_API_KEY or run `hark login`.",
+        503,
+      );
+    return key;
+  }
+
+  /** Says it in the open call, or keeps it for the next one. */
+  deliver(text: string): void {
+    if (this.call?.isOpen && this.call.state !== "connecting" && this.call.state !== "closing") {
+      this.call.announce(text);
+      return;
+    }
+    this.store.state.inbox.push({ at: new Date().toISOString(), text });
+    this.store.save();
+    this.hub.emit({ type: "inbox", inbox: this.store.state.inbox });
+  }
+
+  private safeCredentials(): ReturnType<CredentialStore["read"]> | null {
+    try {
+      return this.credentials.read();
+    } catch {
+      return null;
+    }
+  }
+
+  snapshot(): GatewaySnapshot {
+    const grant = this.safeCredentials()?.t3 ?? null;
+    const today = new Date().toDateString();
+    const seconds = this.store.state.usage
+      .filter((entry) => new Date(entry.startedAt).toDateString() === today)
+      .reduce((sum, entry) => sum + entry.seconds, 0);
+    return {
+      version: VERSION,
+      environment: {
+        origin: this.config.t3Origin ?? grant?.origin ?? discoverT3Origin(this.env),
+        signedIn: grant !== null && Date.parse(grant.expiresAt) > Date.now(),
+        expiresAt: grant?.expiresAt ?? null,
+        access: grant?.access ?? null,
+      },
+      voiceConfigured: Boolean(this.env.OPENAI_API_KEY ?? this.safeCredentials()?.openaiApiKey),
+      call: this.call?.isOpen
+        ? { callId: this.call.callId, state: this.call.state, startedAt: this.call.startedAt }
+        : null,
+      threads: this.threads.list(),
+      inbox: this.store.state.inbox,
+      minutesToday: Math.round((seconds / 60) * 10) / 10,
+    };
+  }
+
+  /** The text history a new session starts with: workspace summary, then the last turns. */
+  private async seedInput(): Promise<LiveInputMessage[]> {
+    await this.threads
+      .refreshProjects(true)
+      .catch((error) => log.warn(`project list: ${(error as Error).message}`));
+    const lines: string[] = [];
+    const projects = this.threads.projectNames();
+    lines.push(
+      projects.length
+        ? `Projects in T3 Code: ${projects.join(", ")}.`
+        : "T3 Code has no projects yet.",
+    );
+    const cards = this.threads.list().slice(0, 8);
+    if (cards.length) {
+      lines.push("Threads from earlier voice calls:");
+      for (const card of cards)
+        lines.push(
+          `- "${card.title}"${card.project ? ` in ${card.project}` : ""}: ${card.status.replace("_", " ")}`,
+        );
+    }
+    const inbox = this.store.state.inbox;
+    if (inbox.length) {
+      lines.push("While the user was away (tell them first, briefly):");
+      for (const item of inbox) lines.push(`- ${item.text}`);
+    }
+    const messages: LiveInputMessage[] = [
+      {
+        type: "message",
+        role: "developer",
+        content: [{ type: "input_text", text: truncate(lines.join("\n"), SEED_SUMMARY_CHARS) }],
+      },
+    ];
+    if (this.config.history) {
+      for (const turn of this.store.state.turns.slice(-SEED_TURNS)) {
+        messages.push({
+          type: "message",
+          role: turn.role,
+          content: [
+            {
+              type: turn.role === "user" ? "input_text" : "output_text",
+              text: truncate(turn.text, 600),
+            },
+          ],
+        });
+      }
+    }
+    return messages;
+  }
+
+  /** A revoked device loses its call too, not only its next request. */
+  endRevokedCall(): void {
+    if (!this.call?.isOpen || !this.callDevice) return;
+    const device = this.callDevice;
+    if (!this.credentials.read().devices.some((d) => d.id === device))
+      void this.call.close("revoked");
+  }
+
+  startCall(sdp: string, deviceId: string): Promise<{ callId: string; sdp: string }> {
+    const run = this.setup.then(() => this.setUpCall(sdp, deviceId));
+    this.setup = run.catch(() => undefined);
+    return run;
+  }
+
+  private async setUpCall(sdp: string, deviceId: string): Promise<{ callId: string; sdp: string }> {
+    if (!sdp.trim()) throw new GatewayError("bad_request", "An SDP offer is required.", 400);
+    const apiKey = this.openaiKey();
+
+    let tools;
+    try {
+      tools = await this.t3().listTools();
+    } catch (error) {
+      if (error instanceof T3AuthError)
+        throw new GatewayError("t3_auth_expired", error.message, 503);
+      throw new GatewayError("t3_unreachable", (error as Error).message, 503);
+    }
+    const policy = toolPolicy(this.config.tools);
+    const input = await this.seedInput();
+    const key = (item: { at: string; text: string }) => `${item.at} ${item.text}`;
+    const seeded = new Set(this.store.state.inbox.map(key));
+
+    let call: CallSession;
+    try {
+      call = await CallSession.start(
+        {
+          endpoint: { apiKey, baseUrl: this.config.live.baseUrl },
+          config: this.config,
+          tools: backendTools(tools, policy),
+          policy,
+          input,
+          safetyId: safetyIdentifier(deviceId),
+          ...(this.options.fetchImpl ? { fetchImpl: this.options.fetchImpl } : {}),
+          ...(this.options.callTiming ? { timing: this.options.callTiming } : {}),
+          callTool: (name, args) => this.t3().callTool(name, args),
+          onState: (callId, state, detail) =>
+            this.hub.emit({ type: "call", callId, state, ...detail }),
+          onStarted: (started) => {
+            // The opening context carried the seeded items; anything that arrived while the call
+            // was connecting is said now instead.
+            const inbox = this.store.state.inbox;
+            if (!inbox.length) return;
+            for (const item of inbox) if (!seeded.has(key(item))) started.announce(item.text);
+            this.store.state.inbox = [];
+            this.store.save();
+            this.hub.emit({ type: "inbox", inbox: [] });
+          },
+          onTurn: (turn) => {
+            if (!this.config.history) return;
+            this.store.state.turns.push(turn);
+            this.store.save();
+          },
+          onToolActivity: (name, state) => this.hub.emit({ type: "tool", name, state }),
+          onToolResult: (name, args, result) => this.threads.onToolResult(name, args, result),
+          onNotice: (level, text) => this.hub.emit({ type: "notice", level, text }),
+          onAuthExpired: () => this.authExpired(),
+          onClosed: ({ unsent, ...summary }) => {
+            this.store.state.usage.push(summary);
+            this.store.save();
+            if (this.call?.callId === summary.callId) {
+              this.call = undefined;
+              this.callDevice = undefined;
+            }
+            // Announcements the call never got to say are kept for the next one.
+            for (const text of unsent) this.deliver(text);
+          },
+          hasRunningWork: () => this.threads.hasRunning(),
+        },
+        sdp,
+      );
+    } catch (error) {
+      if (error instanceof LiveError) {
+        throw new GatewayError(error.code, error.message, error.code === "openai_auth" ? 503 : 502);
+      }
+      throw error;
+    }
+    // One call at a time: the old one ends only once its replacement exists.
+    const previous = this.call;
+    this.call = call;
+    this.callDevice = deviceId;
+    if (previous?.isOpen) void previous.close("replaced");
+    this.hub.emit({ type: "call", callId: call.callId, state: call.state });
+    return { callId: call.callId, sdp: call.answerSdp };
+  }
+
+  private openCall(callId: string): CallSession {
+    if (!this.call?.isOpen || this.call.callId !== callId)
+      throw new GatewayError("not_found", "No such call.", 404);
+    return this.call;
+  }
+
+  sendText(callId: string, text: string): void {
+    const trimmed = text.trim();
+    if (!trimmed) throw new GatewayError("bad_request", "Text is empty.", 400);
+    const call = this.openCall(callId);
+    if (call.state === "closing") throw new GatewayError("call_ending", "The call is ending.", 409);
+    call.sendText(trimmed.slice(0, 4_000));
+  }
+
+  async endCall(callId: string): Promise<void> {
+    const call = this.openCall(callId);
+    await call.close("hung_up");
+  }
+}

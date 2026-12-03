@@ -1,0 +1,74 @@
+import type { ExpoConfig } from "expo/config";
+
+const config: ExpoConfig = {
+  name: "Hark",
+  slug: "hark",
+  scheme: "hark",
+  version: "0.1.0",
+  orientation: "portrait",
+  icon: "./assets/icon.png",
+  userInterfaceStyle: "automatic",
+  ios: {
+    bundleIdentifier: "dev.hark.voice",
+    supportsTablet: true,
+    infoPlist: {
+      // Keeps the call going with the screen locked or another app in front.
+      UIBackgroundModes: ["audio"],
+      NSMicrophoneUsageDescription:
+        "Hark uses the microphone so you can talk to your T3 Code workspace.",
+      NSCameraUsageDescription:
+        "Hark uses the camera to scan the pairing QR code from `hark pair`.",
+      ITSAppUsesNonExemptEncryption: false,
+    },
+  },
+  android: {
+    package: "dev.hark.voice",
+    adaptiveIcon: { foregroundImage: "./assets/adaptive-icon.png", backgroundColor: "#0a0a0a" },
+    permissions: [
+      "RECORD_AUDIO",
+      "MODIFY_AUDIO_SETTINGS",
+      "BLUETOOTH_CONNECT",
+      "WAKE_LOCK",
+      "POST_NOTIFICATIONS",
+      "CAMERA",
+    ],
+  },
+  plugins: [
+    "expo-font",
+    [
+      "expo-splash-screen",
+      {
+        image: "./assets/splash-icon.png",
+        imageWidth: 120,
+        resizeMode: "contain",
+        backgroundColor: "#0a0a0a",
+      },
+    ],
+    ["expo-secure-store", { faceIDPermission: false }],
+    "expo-system-ui",
+    [
+      "expo-camera",
+      {
+        cameraPermission: "Hark uses the camera to scan the pairing QR code from `hark pair`.",
+        recordAudioAndroid: false,
+      },
+    ],
+    [
+      "@config-plugins/react-native-webrtc",
+      {
+        microphonePermission: "Hark uses the microphone so you can talk to your T3 Code workspace.",
+      },
+    ],
+    "./plugins/with-call-service.js",
+    [
+      "expo-build-properties",
+      {
+        // WebRTC's AV1 decoder references a JNI binding this build does not ship; R8 asks for
+        // exactly this rule (react-native-webrtc's own consumer rules keep everything else).
+        android: { extraProguardRules: "-dontwarn org.webrtc.Dav1dDecoder$Natives" },
+      },
+    ],
+  ],
+};
+
+export default config;

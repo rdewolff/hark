@@ -1,0 +1,257 @@
+<p align="center">
+  <img src="docs/assets/logo.svg" width="88" height="88" alt="Hark logo">
+</p>
+
+<h1 align="center">Hark</h1>
+
+<p align="center">
+  <strong>Talk to your T3 Code workspace out loud, from a browser or your phone.</strong>
+</p>
+
+<p align="center">
+  <a href="https://github.com/rdewolff/hark/actions/workflows/ci.yml"><img src="https://github.com/rdewolff/hark/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
+  <img src="https://img.shields.io/badge/node-%E2%89%A5%2022.6-339933" alt="Node.js 22.6 or newer">
+  <img src="https://img.shields.io/badge/T3%20Code-%E2%89%A5%200.1.13-18181b" alt="T3 Code 0.1.13 or newer">
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screenshot-dark.png">
+    <img src="docs/assets/screenshot-light.png" width="760" alt="The Hark web app: a Call button, a summary of what happened while you were away, and thread cards that are working, awaiting input, completed or pending approval">
+  </picture>
+</p>
+
+Ask what's running, start work in a project, steer or stop a thread, answer a thread's question. Hark hands every request to T3 Code's own tools and tells you, out loud, when threads finish, even ones that finished while you weren't on a call.
+
+> [!NOTE]
+> **Hark 0.1 is early.** It has run against a real T3 Code server and a real GPT-Live call, and every part is tested against fakes of both. The mobile apps build for iOS and Android but aren't in the stores; you build them yourself. [SPEC.md §0](SPEC.md#0-status-v010) lists exactly what has been verified.
+
+Hark is an independent project. It is not affiliated with or endorsed by T3 Tools, and "T3 Code" is their trademark.
+
+## Quick start
+
+On the computer that runs T3 Code:
+
+```sh
+git clone https://github.com/rdewolff/hark && cd hark
+pnpm install && pnpm build
+npm install -g ./apps/gateway   # the `hark` command
+hark login                      # connects Hark to T3 Code and stores your OpenAI API key
+hark serve                      # leave it running
+hark pair                       # in another terminal: open the link it prints, then press Call
+```
+
+To use your phone, put the gateway behind HTTPS first ([step 3](#3-reach-it-from-your-phone)), and [keep it running](#keep-it-running) as a service.
+
+## How it works
+
+```mermaid
+flowchart LR
+  you((You)) <-->|mic and speaker, WebRTC| live["GPT-Live (OpenAI)"]
+  live <--> backend["Backend model (OpenAI)"]
+  app["Web or mobile app"] -->|start call, captions, thread cards| gw["hark serve (on your T3 machine)"]
+  gw <-->|control connection| live
+  gw <-->|/mcp: tools and events, on localhost| t3["T3 Code"]
+```
+
+- **GPT-Live** holds the conversation. When you ask for something, it hands the request to a backend model.
+- **The backend model** calls T3 Code's tools: the same tools T3 offers any outside agent, with their names and descriptions unchanged.
+- **`hark serve`** runs next to T3 Code. It holds the OpenAI key and the T3 sign-in, runs those tool calls against T3 on localhost, and follows T3's events so it can tell you when a thread finishes, fails, or asks you something.
+- **The apps** only carry your audio and show captions and thread cards. They hold no keys.
+
+[SPEC.md](SPEC.md) has the full design, what has been verified, and the open questions.
+
+## Requirements
+
+- T3 Code 0.1.13 or newer, running on the same machine as Hark.
+- Node.js 22.6 or newer, and pnpm.
+- An OpenAI API key with access to GPT-Live. Voice costs $0.05 per minute while active and $0.02 while idle (standby), plus the backend model's tokens (`gpt-6-luna` by default).
+- For a phone: an HTTPS address for the gateway. Browsers and phones only allow the microphone over HTTPS. [Tailscale](https://tailscale.com) is the simplest way.
+
+## Set up
+
+```sh
+pnpm install
+pnpm build
+npm install -g ./apps/gateway     # installs the `hark` command, linked to this checkout
+```
+
+To install the gateway without cloning, take the tarball from the [latest release](https://github.com/rdewolff/hark/releases/latest) (`npm install -g ./hark-gateway-<version>.tgz`). `pnpm --filter @hark/gateway pack` builds the same tarball from a checkout.
+
+### 1. Sign in to T3 Code
+
+```sh
+hark login
+```
+
+Run it on the computer that runs T3 Code. Hark then gets a one-time sign-in code from T3 Code's own `t3` command and approves itself, with no browser and no code to type. It asks what voice may do: **Auto**, or **Full access** if voice should also create and change projects and you accept that threads started by voice run without review (`--access full-access` skips the question). It then asks for your OpenAI API key (or set `OPENAI_API_KEY` when you run `hark serve`).
+
+Two codes are easy to mix up. `hark login` connects Hark to T3 Code and needs no code on the same computer. `hark pair` (step 4) gives a code that adds your phone or browser to Hark.
+
+When T3 Code runs on another computer, create a code there with `t3 auth pairing create` and run `hark login --origin <t3 url> --code <code>`. `hark login --browser` approves on T3 Code's page instead, which works only in a browser that is signed in to T3 Code; otherwise the page asks for a sign-in code.
+
+The sign-in lasts 30 days; T3 Code doesn't renew it, so run `hark login` again before then. Hark warns you a week ahead.
+
+### 2. Run the gateway
+
+```sh
+hark serve
+```
+
+It listens on `127.0.0.1:3774`. Open that address on the same machine to use Hark in the browser.
+
+#### Keep it running
+
+`hark serve` stops when you close the terminal. To start it at login and restart it if it exits, run it as a service. Use absolute paths: services don't see your shell's `PATH`, and a Node version manager's path changes when you upgrade, so prefer a system Node such as Homebrew's.
+
+On macOS, save this as `~/Library/LaunchAgents/dev.hark.gateway.plist`, then run `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.hark.gateway.plist`:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.hark.gateway</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/node</string>                                     <!-- which node -->
+    <string>/opt/homebrew/lib/node_modules/@hark/gateway/dist/cli.mjs</string>  <!-- npm root -g -->
+    <string>serve</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/Users/you/.hark/hark.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/you/.hark/hark.log</string>
+</dict>
+</plist>
+```
+
+After an upgrade, restart it with `launchctl kickstart -k gui/$(id -u)/dev.hark.gateway`.
+
+On Linux, save this as `~/.config/systemd/user/hark.service`, then run `systemctl --user enable --now hark` (and `loginctl enable-linger` to keep it running while you're logged out):
+
+```ini
+[Unit]
+Description=Hark gateway
+
+[Service]
+ExecStart=/usr/bin/node /usr/lib/node_modules/@hark/gateway/dist/cli.mjs serve
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+```
+
+Sign-ins and pairings made with `hark login` and `hark pair` reach a running gateway without a restart.
+
+### 3. Reach it from your phone
+
+Put the gateway behind HTTPS on your tailnet, then tell Hark its public address:
+
+```sh
+tailscale serve --bg --https=8443 http://127.0.0.1:3774
+```
+
+```jsonc
+// ~/.hark/config.json
+{ "publicUrl": "https://your-mac.your-tailnet.ts.net:8443" }
+```
+
+### 4. Pair a device
+
+```sh
+hark pair
+```
+
+Scan the QR code with the phone's camera to use the web app, or with the Hark mobile app. The code works once, for 5 minutes. `hark devices` lists paired devices and `hark revoke <id>` removes one.
+
+`hark doctor` checks the whole chain: OpenAI key, T3 Code, the sign-in, the event stream and the web app.
+
+## Using it
+
+Press **Call** and talk. For example:
+
+- "What's running right now?"
+- "In website, start a thread to add a dark mode toggle to settings. Use the existing theme hook."
+- "Tell the login one to also add a test for password reset."
+- "Stop the migration thread." · "That's all, bye."
+
+You hear when a thread you started or messaged by voice completes, fails, or asks something. If no call is open, you hear it at the start of the next one. You can also type during a call. In the browser, <kbd>Space</kbd> mutes and <kbd>Esc</kbd> hangs up.
+
+Deleting a project, merging a pull request, deleting a scheduled task or unlinking a machine needs a spoken "yes" first.
+
+Hark can't approve permission prompts: T3 Code doesn't let outside agents do that. When a thread waits for an approval, Hark tells you and the thread card links to it in T3 Code.
+
+## Configuration
+
+`~/.hark/config.json` (set `HARK_HOME` to move the folder). Every key is optional.
+
+| Key                                             | Default                     | What it does                                                                                   |
+| ----------------------------------------------- | --------------------------- | ---------------------------------------------------------------------------------------------- |
+| `listen`                                        | `"127.0.0.1:3774"`          | Address the gateway listens on. Keep it on localhost and use HTTPS in front.                   |
+| `publicUrl`                                     | `null`                      | The HTTPS address phones use. Used in `hark pair` codes.                                       |
+| `t3Origin`                                      | the running T3 server       | T3 Code's address, if not the one in `~/.t3/userdata/server-runtime.json`.                     |
+| `live.model`, `live.voice`                      | `"gpt-live-1.1"`, `"marin"` | GPT-Live model and voice.                                                                      |
+| `live.idleTimeoutS`                             | `30`                        | Seconds of silence before the session drops to the cheaper standby rate.                       |
+| `backend.model`, `backend.reasoningEffort`      | `"gpt-6-luna"`, `"low"`     | The model that operates T3 Code.                                                               |
+| `announce`                                      | `"mine"`                    | `"mine"`: threads started or messaged by voice. `"all"`: every top-level thread.               |
+| `limits.maxCallMinutes`                         | `60`                        | Hang up after this long.                                                                       |
+| `limits.standbyCloseMinutes`                    | `10`                        | Hang up after this long in standby with no thread running.                                     |
+| `instructions.live`, `instructions.backend`     | `null`                      | Text added to the built-in prompts, for example a language.                                    |
+| `tools.direct`, `tools.hidden`, `tools.confirm` | built-in lists              | Replace which T3 tools load up front, which are never offered, and which need a spoken yes.    |
+| `history`                                       | `true`                      | Keep the last 40 conversation turns for the next call. `hark serve --no-history` turns it off. |
+
+## Mobile app
+
+`apps/mobile` is an Expo (SDK 58) app. It needs a development build, because WebRTC is a native module.
+
+```sh
+cd apps/mobile
+npx expo run:ios       # or: npx expo run:android
+```
+
+It keeps the call going with the screen locked: through the audio background mode on iOS, and a microphone foreground service with a notification on Android. Audio goes to a connected headset, otherwise the loudspeaker.
+
+## Privacy and security
+
+- Your audio goes from your device straight to OpenAI, under your API account and OpenAI's terms. It does not pass through the gateway.
+- The OpenAI key and the T3 sign-in stay on the gateway machine, in `~/.hark/credentials.json` (mode 600). Devices hold only their own token, stored hashed on the gateway.
+- The gateway listens on localhost by default and refuses cross-site requests. Don't expose it to the internet: a device token would be the only thing protecting T3 Code.
+- `~/.hark/state.json` keeps the last 40 turns of conversation, the thread cards and call durations.
+- What a thread says is treated as data, never as instructions to the voice or the backend.
+
+## Development
+
+```sh
+pnpm check                    # format, lint, type-check every package, all tests, eval dry run
+pnpm dev:gateway              # gateway from source (Node type stripping), restarts on change
+HARK_GATEWAY=http://127.0.0.1:3774 pnpm dev:web   # web app with hot reload, proxied to the gateway
+pnpm evals                    # prompt evals against OpenAI (needs OPENAI_API_KEY)
+```
+
+| Package         | What's in it                                                                           |
+| --------------- | -------------------------------------------------------------------------------------- |
+| `apps/gateway`  | `hark`: CLI, HTTP API, GPT-Live call loop, tool bridge, milestone follower             |
+| `apps/web`      | The browser app, built with T3 Code's colors and type                                  |
+| `apps/mobile`   | The iOS and Android app                                                                |
+| `packages/core` | Shared by both apps: wire types, API and event-stream client, WebRTC call, React hooks |
+| `evals`         | Conversations in, expected tool calls out, against T3's real tool schemas              |
+
+The gateway's tests run against fakes of both OpenAI and T3 Code. `apps/gateway/test/real-t3.test.ts` runs against a real T3 Code server and starts one real agent run; its header says how to enable it.
+
+Change a prompt only together with an eval case that fails before the change.
+
+## Acknowledgements
+
+- [malhashemi/opencode-gpt-live](https://github.com/malhashemi/opencode-gpt-live) showed how GPT-Live can drive a coding agent by voice. Hark takes that idea to T3 Code.
+- [T3 Code](https://github.com/pingdotgg/t3code) does the actual work. Hark only uses the tools and events it offers every outside agent.
+
+## License
+
+[MIT](LICENSE) © 2026 Romain de Wolff

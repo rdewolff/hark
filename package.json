@@ -1,0 +1,37 @@
+{
+  "name": "hark",
+  "private": true,
+  "description": "Talk to T3 Code out loud: real-time voice control from a browser or your phone.",
+  "homepage": "https://github.com/rdewolff/hark#readme",
+  "bugs": {
+    "url": "https://github.com/rdewolff/hark/issues"
+  },
+  "license": "MIT",
+  "author": "Romain de Wolff",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/rdewolff/hark.git"
+  },
+  "type": "module",
+  "scripts": {
+    "build": "pnpm --filter @hark/core build && pnpm --filter @hark/web build && pnpm --filter @hark/gateway build",
+    "dev:gateway": "pnpm --filter @hark/gateway dev",
+    "dev:web": "pnpm --filter @hark/web dev",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r --filter '!@hark/mobile' test",
+    "lint": "oxlint --deny-warnings apps packages evals",
+    "fmt": "oxfmt",
+    "fmt:check": "oxfmt --check",
+    "check": "pnpm fmt:check && pnpm lint && pnpm typecheck && pnpm test",
+    "evals": "pnpm --filter @hark/evals start"
+  },
+  "devDependencies": {
+    "oxfmt": "0.70.0",
+    "oxlint": "1.85.0",
+    "typescript": "7.0.2"
+  },
+  "engines": {
+    "node": ">=22.6"
+  },
+  "packageManager": "pnpm@12.6.0"
+}

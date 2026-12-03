@@ -1,0 +1,218 @@
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { serveStatic } from "@hono/node-server/serve-static";
+import { type Context, Hono } from "hono";
+import { bodyLimit } from "hono/body-limit";
+import { streamSSE } from "hono/streaming";
+
+import { authenticate, RateLimit, redeemPairingCode } from "./devices.ts";
+import { type Gateway, GatewayError } from "./gateway.ts";
+import type { HubEvent } from "./hub.ts";
+import { log } from "./log.ts";
+import type { Device } from "./state.ts";
+
+export interface AppOptions {
+  /** Directory of the built web app; omitted in tests. */
+  webRoot?: string;
+  /** Ends each event stream after this long so clients reconnect with a fresh buffer. */
+  streamMaxMs?: number;
+  heartbeatMs?: number;
+}
+
+type Env = { Variables: { device: Device } };
+
+const SECURITY_HEADERS: Record<string, string> = {
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "no-referrer",
+  "permissions-policy": "microphone=(self), camera=()",
+};
+
+const PAGE_CSP = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data:",
+  "font-src 'self' data:",
+  "connect-src 'self'",
+  "media-src 'self' blob: mediastream:",
+  "manifest-src 'self'",
+  "frame-ancestors 'none'",
+  "base-uri 'none'",
+  "form-action 'none'",
+].join("; ");
+
+function errorBody(code: string, message: string) {
+  return { error: { code, message } };
+}
+
+/** Requests from a browser must come from the page the gateway serves. */
+function sameOrigin(c: Context): boolean {
+  const origin = c.req.header("origin");
+  if (!origin) return true;
+  try {
+    const host = c.req.header("x-forwarded-host") ?? c.req.header("host");
+    return new URL(origin).host === host;
+  } catch {
+    return false;
+  }
+}
+
+export function createApp(gateway: Gateway, options: AppOptions = {}): Hono<Env> {
+  const app = new Hono<Env>();
+  // Only wrong codes count, so a pairing that works is never blocked by earlier traffic. Codes are
+  // 40 bits and live 5 minutes: 20 guesses a minute cannot find one.
+  const pairFailures = new RateLimit(20, 60_000);
+
+  app.use("*", async (c, next) => {
+    await next();
+    for (const [key, value] of Object.entries(SECURITY_HEADERS)) c.header(key, value);
+  });
+
+  app.onError((error, c) => {
+    if (error instanceof GatewayError)
+      return c.json(errorBody(error.code, error.message), error.status);
+    log.error(`${c.req.method} ${c.req.path}: ${(error as Error).stack ?? error}`);
+    return c.json(errorBody("internal", "Something went wrong in the gateway."), 500);
+  });
+
+  app.use("/v1/*", async (c, next) => {
+    if (!sameOrigin(c))
+      return c.json(errorBody("forbidden", "Cross-origin requests are not allowed."), 403);
+    c.header("cache-control", "no-store");
+    await next();
+  });
+  app.use(
+    "/v1/*",
+    bodyLimit({
+      maxSize: 64 * 1024,
+      onError: (c) => c.json(errorBody("bad_request", "Request too large."), 413),
+    }),
+  );
+
+  app.get("/v1/health", (c) => c.json({ ok: true, version: gateway.snapshot().version }));
+
+  app.post("/v1/pair", async (c) => {
+    if (pairFailures.blocked())
+      return c.json(errorBody("rate_limited", "Too many wrong codes. Wait a minute."), 429);
+    const body = (await c.req.json().catch(() => ({}))) as { code?: unknown; device?: unknown };
+    if (typeof body.code !== "string")
+      return c.json(errorBody("bad_request", "A pairing code is required."), 400);
+    const device = typeof body.device === "string" ? body.device : "Device";
+    const paired = redeemPairingCode(gateway.credentials, body.code, device);
+    if (!paired) pairFailures.record();
+    if (!paired)
+      return c.json(
+        errorBody("invalid_code", "That code is wrong or expired. Run `hark pair` for a new one."),
+        401,
+      );
+    log.info(`paired device ${paired.device.id} (${paired.device.name})`);
+    return c.json({ token: paired.token, deviceId: paired.device.id });
+  });
+
+  app.use("/v1/*", async (c, next) => {
+    if (c.req.path === "/v1/pair" || c.req.path === "/v1/health") return next();
+    const header = c.req.header("authorization") ?? "";
+    const token = header.toLowerCase().startsWith("bearer ") ? header.slice(7).trim() : undefined;
+    const device = authenticate(gateway.credentials, token);
+    if (!device)
+      return c.json(errorBody("unauthorized", "This device is not paired. Pair it again."), 401);
+    c.set("device", device);
+    return next();
+  });
+
+  app.get("/v1/state", (c) => c.json(gateway.snapshot()));
+
+  app.post("/v1/calls", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as { sdp?: unknown };
+    if (typeof body.sdp !== "string")
+      return c.json(errorBody("bad_request", "An SDP offer is required."), 400);
+    const call = await gateway.startCall(body.sdp, c.get("device").id);
+    return c.json(call, 201);
+  });
+
+  app.post("/v1/calls/:id/text", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as { text?: unknown };
+    if (typeof body.text !== "string")
+      return c.json(errorBody("bad_request", "Text is required."), 400);
+    gateway.sendText(c.req.param("id"), body.text);
+    return c.body(null, 202);
+  });
+
+  app.delete("/v1/calls/:id", (c) => {
+    // Accepted at once; `call` events report when the close is confirmed.
+    void gateway.endCall(c.req.param("id")).catch(() => {});
+    return c.body(null, 202);
+  });
+
+  app.get("/v1/events", (c) =>
+    streamSSE(c, async (stream) => {
+      const token = (c.req.header("authorization") ?? "").slice(7).trim();
+      const queue: HubEvent[] = [];
+      let wake: (() => void) | undefined;
+      const unsubscribe = gateway.hub.subscribe((event) => {
+        queue.push(event);
+        wake?.();
+      });
+      const snapshot = gateway.snapshot();
+      queue.unshift(
+        { type: "threads", threads: snapshot.threads },
+        { type: "inbox", inbox: snapshot.inbox },
+        snapshot.call
+          ? { type: "call", callId: snapshot.call.callId, state: snapshot.call.state as never }
+          : { type: "call", callId: null, state: "closed" },
+      );
+      const endAt = Date.now() + (options.streamMaxMs ?? 10 * 60_000);
+      let aborted = false;
+      stream.onAbort(() => {
+        aborted = true;
+        wake?.();
+      });
+      try {
+        while (!aborted && Date.now() < endAt) {
+          // A device revoked while connected loses its stream at the next event or heartbeat.
+          if (!authenticate(gateway.credentials, token)) break;
+          while (queue.length) {
+            const event = queue.shift()!;
+            await stream.writeSSE({ event: event.type, data: JSON.stringify(event) });
+          }
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          await new Promise<void>((resolve) => {
+            wake = resolve;
+            timer = setTimeout(resolve, options.heartbeatMs ?? 25_000);
+          });
+          clearTimeout(timer);
+          wake = undefined;
+          if (!queue.length && !aborted) await stream.write(": keepalive\n\n");
+        }
+      } finally {
+        unsubscribe();
+      }
+    }),
+  );
+
+  app.all("/v1/*", (c) => c.json(errorBody("not_found", "No such route."), 404));
+
+  const webRoot = options.webRoot;
+  if (webRoot && existsSync(join(webRoot, "index.html"))) {
+    const index = readFileSync(join(webRoot, "index.html"), "utf8");
+    app.use(
+      "/assets/*",
+      async (c, next) => {
+        await next();
+        if (c.res.status === 200) c.header("cache-control", "public, max-age=31536000, immutable");
+      },
+      serveStatic({ root: webRoot }),
+    );
+    app.use("*", serveStatic({ root: webRoot, index: "__none__" }));
+    app.get("*", (c) => {
+      c.header("content-security-policy", PAGE_CSP);
+      c.header("cache-control", "no-cache");
+      return c.html(index);
+    });
+  } else {
+    app.get("/", (c) =>
+      c.text("Hark gateway is running. The web app was not built (pnpm build).", 200),
+    );
+  }
+  return app;
+}

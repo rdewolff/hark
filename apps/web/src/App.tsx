@@ -1,0 +1,246 @@
+import { type HarkApi, PHASE_LABEL, toolLabel } from "@hark/core";
+import { type Connection, useGateway } from "@hark/core/react";
+import { Phone } from "lucide-react";
+import { useEffect } from "react";
+
+import { CallBar } from "./components/CallBar";
+import { Logo } from "./components/Logo";
+import { Notices, Rich } from "./components/Notices";
+import { Orb } from "./components/Orb";
+import { PairScreen } from "./components/PairScreen";
+import { ThreadList } from "./components/ThreadList";
+import { Button } from "./components/ui/button";
+import { Kbd } from "./components/ui/kbd";
+import { useBrowserCall } from "./hooks/useCall";
+import { usePairing } from "./hooks/usePairing";
+import { cn } from "./lib/cn";
+import { webrtcSupported } from "./lib/rtc";
+
+function EnvironmentChip({
+  origin,
+  connection,
+  signedIn,
+}: {
+  origin: string | null;
+  connection: Connection;
+  signedIn: boolean;
+}) {
+  const host = origin ? new URL(origin).host : "T3 Code";
+  const ok = connection === "connected" && signedIn;
+  const label =
+    connection !== "connected"
+      ? "Reconnecting to the gateway"
+      : signedIn
+        ? `Connected to T3 Code at ${host}`
+        : "Not signed in to T3 Code";
+  return (
+    <span
+      className="inline-flex max-w-[55vw] items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs text-muted-foreground"
+      title={label}
+    >
+      <span
+        className={cn(
+          "size-1.5 shrink-0 rounded-full",
+          ok
+            ? "bg-emerald-500"
+            : connection === "connected"
+              ? "bg-amber-500"
+              : "animate-status-pulse bg-muted-foreground",
+        )}
+      />
+      <span className="truncate">{connection === "connected" ? host : "Reconnecting…"}</span>
+      <span className="sr-only">{label}</span>
+    </span>
+  );
+}
+
+export function App() {
+  const pairing = usePairing();
+  if (!pairing.api)
+    return (
+      <PairScreen onPair={pairing.pair} pending={pairing.pending} initialError={pairing.error} />
+    );
+  return <Workspace api={pairing.api} onUnpair={pairing.unpair} />;
+}
+
+function Workspace({ api, onUnpair }: { api: HarkApi; onUnpair: () => void }) {
+  const gateway = useGateway(api, { onUnauthorized: onUnpair });
+  const call = useBrowserCall(gateway);
+  const { inCall, toggleMute, hangUp } = call;
+
+  useEffect(() => {
+    if (!inCall) return;
+    const onKey = (event: KeyboardEvent) => {
+      const typing =
+        event.target instanceof HTMLElement &&
+        (event.target.isContentEditable || ["INPUT", "TEXTAREA"].includes(event.target.tagName));
+      if (event.key === "Escape") void hangUp();
+      else if (event.key === " " && !typing && !(event.target instanceof HTMLButtonElement)) {
+        event.preventDefault();
+        toggleMute();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [inCall, toggleMute, hangUp]);
+
+  const secure = window.isSecureContext && webrtcSupported();
+  const phaseText =
+    call.phase === "idle"
+      ? null
+      : call.phase === "working" && gateway.toolActivity
+        ? toolLabel(gateway.toolActivity)
+        : PHASE_LABEL[call.phase];
+
+  return (
+    <div className="flex min-h-full flex-col">
+      <header className="sticky top-0 z-10 flex h-13 items-center justify-between gap-3 border-b px-4 pt-[env(safe-area-inset-top)] surface-glass sm:px-5">
+        <div className="flex items-center gap-2">
+          <Logo className="size-6" />
+          <span className="text-sm font-semibold">Hark</span>
+          <span className="hidden text-xs text-muted-foreground sm:inline">voice for T3 Code</span>
+        </div>
+        <EnvironmentChip
+          origin={gateway.snapshot?.environment.origin ?? null}
+          connection={gateway.connection}
+          signedIn={gateway.snapshot?.environment.signedIn ?? false}
+        />
+      </header>
+
+      <main className="flex-1">
+        <div className="mx-auto flex w-full max-w-[46rem] flex-col gap-6 px-4 pt-6 pb-10 sm:px-5">
+          <Notices notices={gateway.notices} onDismiss={gateway.dismiss} />
+          {!secure && (
+            <Notices
+              notices={[
+                {
+                  id: -1,
+                  level: "warning",
+                  text: "The microphone needs HTTPS. Open Hark at its HTTPS address, or on this machine at localhost.",
+                },
+              ]}
+              onDismiss={() => {}}
+            />
+          )}
+
+          <section aria-label="Voice call" className="flex flex-col items-center gap-3">
+            <Orb phase={call.phase} levels={call.levels} />
+            <div
+              className={cn(
+                "flex items-center gap-2 text-sm text-muted-foreground",
+                phaseText ? "min-h-5" : "hidden",
+              )}
+              aria-live="polite"
+            >
+              {phaseText && (
+                <>
+                  <span
+                    className={cn(
+                      "size-1.5 rounded-full",
+                      call.phase === "working"
+                        ? "animate-status-pulse bg-sky-500 dark:bg-sky-300/80"
+                        : call.phase === "speaking"
+                          ? "bg-primary"
+                          : "bg-emerald-500",
+                    )}
+                  />
+                  {phaseText}
+                  {call.muted && <span className="text-destructive-foreground">· Muted</span>}
+                </>
+              )}
+            </div>
+
+            {inCall ? (
+              <div
+                className="flex min-h-16 w-full max-w-lg flex-col gap-1.5 text-center"
+                aria-live="off"
+              >
+                {call.captions.map((caption, index) => (
+                  <p
+                    key={index}
+                    className={cn(
+                      "line-clamp-2 text-balance text-base leading-snug",
+                      caption.role === "user" ? "text-muted-foreground" : "text-foreground",
+                    )}
+                  >
+                    {caption.text}
+                  </p>
+                ))}
+              </div>
+            ) : (
+              <div className="flex flex-col items-center gap-3">
+                <Button
+                  size="call"
+                  onClick={() => void call.start()}
+                  disabled={!secure || call.phase !== "idle"}
+                  aria-label="Start a voice call"
+                >
+                  <Phone />
+                  Call
+                </Button>
+                <p className="max-w-sm text-center text-sm text-muted-foreground">
+                  Ask what's running, start work in a project, or answer a thread's question. You'll
+                  hear when threads finish.
+                </p>
+              </div>
+            )}
+          </section>
+
+          {!inCall && gateway.inbox.length > 0 && (
+            <section
+              aria-labelledby="inbox-heading"
+              className="rounded-xl border bg-card p-4 shadow-xs/5"
+            >
+              <h2 id="inbox-heading" className="text-sm font-medium">
+                While you were away
+              </h2>
+              <p className="mt-0.5 text-2xs text-muted-foreground">
+                Hark tells you about these at the start of your next call.
+              </p>
+              <ul className="mt-3 flex flex-col gap-2">
+                {gateway.inbox.map((item) => (
+                  <li key={item.at + item.text} className="text-sm leading-relaxed">
+                    <Rich text={item.text} />
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
+
+          <ThreadList threads={gateway.threads} />
+
+          <footer className="flex flex-wrap items-center justify-between gap-2 px-1 text-2xs text-muted-foreground">
+            <span>
+              {gateway.snapshot ? `${gateway.snapshot.minutesToday} min of voice today` : ""}
+              {gateway.snapshot?.environment.access
+                ? ` · T3 access: ${gateway.snapshot.environment.access}`
+                : ""}
+            </span>
+            {!inCall && (
+              <span className="hidden sm:inline">
+                In a call: <Kbd>Space</Kbd> mute · <Kbd>Esc</Kbd> hang up
+              </span>
+            )}
+            <button
+              type="button"
+              className="underline-offset-2 hover:text-foreground hover:underline"
+              onClick={onUnpair}
+            >
+              Unpair this device
+            </button>
+          </footer>
+        </div>
+      </main>
+
+      {inCall && (
+        <CallBar
+          muted={call.muted}
+          ending={call.ending}
+          onMute={toggleMute}
+          onHangUp={() => void hangUp()}
+          onSend={(text) => void call.sendText(text)}
+        />
+      )}
+    </div>
+  );
+}

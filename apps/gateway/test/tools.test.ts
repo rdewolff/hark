@@ -1,0 +1,214 @@
+import { describe, expect, it, vi } from "vitest";
+
+import { T3AuthError } from "../src/t3.ts";
+import {
+  backendTools,
+  canonicalArgs,
+  DEFAULT_DIRECT,
+  formatResult,
+  matchesName,
+  needsConfirmation,
+  OUTPUT_LIMIT,
+  ToolRunner,
+  toolPolicy,
+  truncate,
+} from "../src/tools.ts";
+import { SAMPLE_TOOLS, textResult } from "./fakes.ts";
+
+const policy = toolPolicy({ direct: [], hidden: [], confirm: [] });
+
+describe("backendTools", () => {
+  const tools = backendTools(SAMPLE_TOOLS, policy);
+  const byName = new Map(
+    tools.flatMap((tool) => (tool.type === "function" ? [[tool.name, tool]] : [])),
+  );
+
+  it("passes T3's names, descriptions and schemas through", () => {
+    expect(byName.get("t3_thread_launch")).toEqual({
+      type: "function",
+      name: "t3_thread_launch",
+      description: "Launch a thread.",
+      parameters: SAMPLE_TOOLS[1]!.inputSchema,
+      strict: false,
+    });
+  });
+
+  it("defers everything outside the direct list and adds tool search", () => {
+    expect(byName.get("t3_thread_list")?.defer_loading).toBeUndefined();
+    expect(byName.get("pull_request_list")?.defer_loading).toBe(true);
+    expect(tools.at(-1)).toEqual({ type: "tool_search" });
+  });
+
+  it("drops hidden tools and $schema, and adds end_call", () => {
+    expect(byName.has("delegate_task")).toBe(false);
+    expect(byName.has("preview_open")).toBe(false);
+    expect(byName.get("pull_request_list")?.parameters).toEqual({ type: "object", properties: {} });
+    expect(byName.get("end_call")?.defer_loading).toBeUndefined();
+  });
+
+  it("omits tool search when nothing is deferred", () => {
+    const direct = backendTools(SAMPLE_TOOLS.slice(0, 2), policy);
+    expect(direct.some((tool) => tool.type === "tool_search")).toBe(false);
+  });
+
+  it("uses config lists when given", () => {
+    const custom = toolPolicy({
+      direct: ["pull_request_list"],
+      hidden: ["t3_thread_*"],
+      confirm: ["x"],
+    });
+    const names = backendTools(SAMPLE_TOOLS, custom).flatMap((tool) =>
+      tool.type === "function" ? [tool.name] : [],
+    );
+    expect(names).not.toContain("t3_thread_list");
+    expect(names).toContain("delegate_task");
+    expect(DEFAULT_DIRECT).toContain("t3_thread_launch");
+  });
+});
+
+describe("helpers", () => {
+  it("matches prefixes and exact names", () => {
+    expect(matchesName(["html_*", "exact"], "html_preview")).toBe(true);
+    expect(matchesName(["html_*", "exact"], "exactly")).toBe(false);
+  });
+
+  it("canonicalizes arguments without clientRequestId", () => {
+    expect(canonicalArgs({ b: 1, a: { d: 2, c: [{ z: 1, y: 2 }] }, clientRequestId: "x" })).toBe(
+      canonicalArgs({ a: { c: [{ y: 2, z: 1 }], d: 2 }, b: 1, clientRequestId: "y" }),
+    );
+  });
+
+  it("matches confirm entries with and without an action", () => {
+    expect(needsConfirmation(["t3_project_delete"], "t3_project_delete", {})).toBe(true);
+    expect(
+      needsConfirmation(["t3_thread_organize:archive"], "t3_thread_organize", { action: "pin" }),
+    ).toBe(false);
+    expect(
+      needsConfirmation(["t3_thread_organize:archive"], "t3_thread_organize", {
+        action: "archive",
+      }),
+    ).toBe(true);
+  });
+
+  it("formats structured results, errors and long output", () => {
+    expect(formatResult(textResult({ ok: 1 })).output).toBe('{"ok":1}');
+    expect(
+      formatResult(textResult({ code: "capability_denied", message: "Needs full access." }, true)),
+    ).toEqual({
+      output: '{"error":"Needs full access."}',
+      isError: true,
+    });
+    expect(formatResult({ content: [{ type: "text", text: "plain" }] }).output).toBe("plain");
+    const long = formatResult({
+      content: [{ type: "text", text: "x".repeat(OUTPUT_LIMIT + 10) }],
+    }).output;
+    expect(long.endsWith("…[truncated]")).toBe(true);
+    expect(long.length).toBe(OUTPUT_LIMIT + "…[truncated]".length);
+  });
+
+  it("never splits a surrogate pair", () => {
+    expect(truncate("ab😀cd", 3)).toBe("ab…[truncated]");
+  });
+});
+
+describe("ToolRunner", () => {
+  function runner(overrides: Partial<ConstructorParameters<typeof ToolRunner>[1]> = {}) {
+    let now = 1_000;
+    let voiceTurnAt = 0;
+    let userTurnAt = 0;
+    const deps = {
+      callTool: vi.fn(async () => textResult({ deleted: true })),
+      answeredSince: (at: number) => voiceTurnAt > at && userTurnAt > voiceTurnAt,
+      onEndCall: vi.fn(),
+      onActivity: vi.fn(),
+      onResult: vi.fn(),
+      onAuthExpired: vi.fn(),
+      now: () => now,
+      ...overrides,
+    };
+    return {
+      deps,
+      runner: new ToolRunner(policy, deps),
+      /** The voice asks, then the user answers in a new turn. */
+      speak: () => {
+        voiceTurnAt = ++now;
+        userTurnAt = ++now;
+      },
+      /** More user speech with no question in between, such as a late transcript. */
+      userOnly: () => (userTurnAt = ++now),
+      tick: () => ++now,
+    };
+  }
+  const deleteCall = { callId: "c1", name: "t3_project_delete", arguments: '{"projectId":"p1"}' };
+
+  it("refuses a confirm-listed call until the user speaks after the refusal", async () => {
+    const { runner: r, deps, speak, tick } = runner();
+    expect(JSON.parse(await r.run(deleteCall))).toHaveProperty("confirmation_required");
+    tick();
+    // The model retrying on its own does not count as a yes.
+    expect(JSON.parse(await r.run(deleteCall))).toHaveProperty("confirmation_required");
+    expect(deps.callTool).not.toHaveBeenCalled();
+    speak();
+    expect(await r.run(deleteCall)).toBe('{"deleted":true}');
+    expect(deps.callTool).toHaveBeenCalledWith("t3_project_delete", { projectId: "p1" });
+    // The confirmation is used up.
+    tick();
+    expect(JSON.parse(await r.run(deleteCall))).toHaveProperty("confirmation_required");
+  });
+
+  it("does not take a late transcript of the request as a yes", async () => {
+    const { runner: r, deps, userOnly } = runner();
+    await r.run(deleteCall);
+    userOnly();
+    expect(JSON.parse(await r.run(deleteCall))).toHaveProperty("confirmation_required");
+    expect(deps.callTool).not.toHaveBeenCalled();
+  });
+
+  it("asks again when the arguments changed", async () => {
+    const { runner: r, deps, speak } = runner();
+    await r.run(deleteCall);
+    speak();
+    expect(
+      JSON.parse(await r.run({ ...deleteCall, arguments: '{"projectId":"p2"}' })),
+    ).toHaveProperty("confirmation_required");
+    expect(deps.callTool).not.toHaveBeenCalled();
+  });
+
+  it("handles end_call, hidden tools and bad arguments locally", async () => {
+    const { runner: r, deps } = runner();
+    expect(await r.run({ callId: "e", name: "end_call", arguments: "" })).toMatch(/goodbye/);
+    expect(deps.onEndCall).toHaveBeenCalledOnce();
+    expect(
+      JSON.parse(await r.run({ callId: "h", name: "delegate_task", arguments: "{}" })).error,
+    ).toMatch(/not available/);
+    expect(
+      JSON.parse(await r.run({ callId: "b", name: "t3_thread_list", arguments: "[1]" })).error,
+    ).toMatch(/JSON object/);
+    expect(deps.callTool).not.toHaveBeenCalled();
+  });
+
+  it("reports activity, results and auth failures", async () => {
+    const failing = runner({
+      callTool: vi.fn(async () => Promise.reject(new T3AuthError("expired"))),
+    });
+    expect(
+      JSON.parse(
+        await failing.runner.run({ callId: "x", name: "t3_thread_list", arguments: "{}" }),
+      ),
+    ).toEqual({ error: "expired" });
+    expect(failing.deps.onAuthExpired).toHaveBeenCalledOnce();
+    expect(failing.deps.onActivity).toHaveBeenLastCalledWith("t3_thread_list", "failed");
+
+    const ok = runner();
+    await ok.runner.run({ callId: "y", name: "t3_thread_list", arguments: '{"allProjects":true}' });
+    expect(vi.mocked(ok.deps.onActivity).mock.calls).toEqual([
+      ["t3_thread_list", "running"],
+      ["t3_thread_list", "done"],
+    ]);
+    expect(ok.deps.onResult).toHaveBeenCalledWith(
+      "t3_thread_list",
+      { allProjects: true },
+      expect.anything(),
+    );
+  });
+});
