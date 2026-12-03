@@ -7,17 +7,24 @@ import QRCode from "qrcode";
 import { createPairingCode, formatCode, revokeDevice } from "./devices.ts";
 import { log } from "./log.ts";
 import { cliContext, parseListen, runDoctor, startGateway } from "./service.ts";
-import {
-  type Config,
-  CredentialStore,
-  discoverT3Origin,
-  GatewayBlockedError,
-  harkHome,
-  loadConfig,
-  VERSION,
-} from "./state.ts";
-import { createLocalSignInCode, type LocalSignInCode, localT3Cli } from "./local-t3.ts";
-import { ACCESS_LEVELS, type AccessLevel, login, type T3Grant } from "./t3.ts";
+import { CredentialStore, GatewayBlockedError, harkHome, loadConfig, VERSION } from "./state.ts";
+import { createLocalSignInCode, type LocalSignInCode } from "./local-t3.ts";
+import { ACCESS_LEVELS, type AccessLevel, login, revokeToken, type T3Grant } from "./t3.ts";
+import { defaultRun, locateT3, selectTarget } from "./t3-locate.ts";
+
+/** Two origins name the same server (`localhost` is `127.0.0.1`). */
+function sameOrigin(a: string | null, b: string): boolean {
+  const normalize = (origin: string) => {
+    try {
+      const url = new URL(origin);
+      const host = url.hostname === "localhost" ? "127.0.0.1" : url.hostname;
+      return `${url.protocol}//${host}:${url.port || (url.protocol === "https:" ? "443" : "80")}`;
+    } catch {
+      return origin;
+    }
+  };
+  return a !== null && normalize(a) === normalize(b);
+}
 
 const HELP = `hark ${VERSION} — real-time voice control for T3 Code
 
@@ -111,16 +118,6 @@ function prompt(question: string, hidden: boolean): Promise<string> {
   });
 }
 
-function t3OriginFor(config: Config, flag?: string): string {
-  const origin = flag ?? config.t3Origin ?? discoverT3Origin();
-  if (!origin) {
-    throw new Error(
-      "No running T3 Code server found. Start T3 Code, or pass --origin http://host:port.",
-    );
-  }
-  return origin.replace(/\/$/, "");
-}
-
 const ACCESS_NAMES: Record<string, string> = {
   "read-only": "read-only access",
   "approval-required": "approval-required access",
@@ -166,7 +163,19 @@ async function commandLogin(args: string[]): Promise<void> {
     process.exitCode = 1;
     return;
   }
-  const origin = t3OriginFor(config, values.origin);
+  const targets = await locateT3({
+    env: process.env,
+    platform: process.platform,
+    config,
+    run: defaultRun,
+  });
+  const selected = selectTarget(targets, config.t3Target);
+  const found = values.origin ?? config.t3Origin ?? (selected?.running ? selected.origin : null);
+  if (!found)
+    throw new Error(
+      "No running T3 Code server found. Start T3 Code, or pass --origin http://host:port.",
+    );
+  const origin = found.replace(/\/$/, "");
   let access = values.access as AccessLevel | undefined;
   if (access && !ACCESS_LEVELS.includes(access))
     throw new Error(`--access must be one of ${ACCESS_LEVELS.join(", ")}`);
@@ -174,14 +183,20 @@ async function commandLogin(args: string[]): Promise<void> {
   console.log(`Connecting Hark to T3 Code at ${origin}.`);
   let code = values.code;
   let local: LocalSignInCode | undefined;
-  const cli = code || values.browser ? null : localT3Cli(origin);
-  if (cli) {
+  const cli =
+    code || values.browser || !selected?.running || !sameOrigin(selected.origin, origin)
+      ? null
+      : selected.cli;
+  if (cli && selected) {
     try {
-      local = await createLocalSignInCode(cli);
+      local = await createLocalSignInCode(cli, defaultRun, {
+        env: process.env,
+        home: selected.home,
+      });
       code = local.code;
       console.log("T3 Code runs on this computer, so no browser or code is needed.");
     } catch (error) {
-      console.log(`Could not get a sign-in code from ${cli}: ${(error as Error).message}`);
+      console.log(`Could not get a sign-in code from ${cli.file}: ${(error as Error).message}`);
       console.log("Approving in the browser instead.");
     }
   }
@@ -212,7 +227,10 @@ async function commandLogin(args: string[]): Promise<void> {
     await local?.revoke();
     throw error;
   }
+  const previous = store.read().t3;
   store.update((current) => ({ ...current, t3: grant }));
+  if (previous && previous.accessToken !== grant.accessToken)
+    await revokeToken(previous.origin, previous.accessToken);
   const days = Math.round((Date.parse(grant.expiresAt) - Date.now()) / 86_400_000);
   console.log(
     `Connected${grant.access ? ` with ${ACCESS_NAMES[grant.access] ?? grant.access}` : ""}. The sign-in lasts ${days} days; run \`hark login\` again before it ends.`,

@@ -1,9 +1,4 @@
-import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
-
-import { discoverT3Origin } from "./state.ts";
+import { type Run, type T3Cli, t3Invocation } from "./t3-locate.ts";
 
 /**
  * When T3 Code runs on this computer, its own `t3` command can issue the one-time sign-in code
@@ -11,36 +6,60 @@ import { discoverT3Origin } from "./state.ts";
  * so using it grants nothing new.
  */
 
-/** The `t3` command T3 Code installs, if the T3 Code server at `origin` runs on this computer. */
-export function localT3Cli(origin: string, env: NodeJS.ProcessEnv = process.env): string | null {
-  const running = discoverT3Origin(env);
-  if (!running || normalize(running) !== normalize(origin)) return null;
-  const t3Home = env.T3CODE_HOME ?? join(homedir(), ".t3");
-  for (const candidate of [env.T3CODE_CLI_PATH, join(t3Home, "bin", "t3")]) {
-    if (candidate && existsSync(candidate)) return candidate;
-  }
-  return null;
-}
-
 export interface LocalSignInCode {
   code: string;
   /** Withdraws the code if it was not used. */
   revoke(): Promise<void>;
 }
 
+const TIMEOUT_MS = 30_000;
+
+async function runT3(
+  cli: T3Cli,
+  args: string[],
+  run: Run,
+  env: NodeJS.ProcessEnv,
+  home: string,
+): Promise<string> {
+  const invocation = t3Invocation(cli, args, env, home);
+  let result;
+  try {
+    result = await run(invocation.file, invocation.args, {
+      ...invocation.options,
+      timeoutMs: TIMEOUT_MS,
+    });
+  } catch (error) {
+    throw new Error((error as Error).message);
+  }
+  if (result.code !== 0) {
+    const detail = result.stderr.trim().split(/\r?\n/).at(-1)?.trim();
+    throw new Error(detail || `t3 exited with code ${result.code}`);
+  }
+  return result.stdout;
+}
+
 /** Issues a single-use T3 Code sign-in code that expires after five minutes. */
 export async function createLocalSignInCode(
-  cli: string,
-  env: NodeJS.ProcessEnv = process.env,
+  cli: T3Cli,
+  run: Run,
+  options: { env: NodeJS.ProcessEnv; home: string },
 ): Promise<LocalSignInCode> {
-  const output = await run(
+  const output = await runT3(
     cli,
-    ["auth", "pairing", "create", "--ttl", "5m", "--label", "Hark sign-in", "--json"],
-    env,
+    ["auth", "pairing", "create", "--ttl", "5m", "--label", "Hark", "--json"],
+    run,
+    options.env,
+    options.home,
   );
   let parsed: { id?: unknown; credential?: unknown };
   try {
-    parsed = JSON.parse(output) as typeof parsed;
+    // A login shell may print a banner first: the JSON is the last line that parses.
+    const line = output
+      .trim()
+      .split(/\r?\n/)
+      .reverse()
+      .find((candidate) => candidate.trim().startsWith("{"));
+    parsed = JSON.parse(line ?? output) as typeof parsed;
   } catch {
     throw new Error("`t3 auth pairing create` did not print JSON.");
   }
@@ -51,32 +70,11 @@ export async function createLocalSignInCode(
   return {
     code: credential,
     revoke: () =>
-      run(cli, ["auth", "pairing", "revoke", id], env).then(
-        () => {},
-        () => {},
-      ),
+      /^[\w-]+$/.test(id)
+        ? runT3(cli, ["auth", "pairing", "revoke", id], run, options.env, options.home).then(
+            () => {},
+            () => {},
+          )
+        : Promise.resolve(),
   };
-}
-
-function normalize(origin: string): string {
-  try {
-    const url = new URL(origin);
-    const host = url.hostname === "localhost" ? "127.0.0.1" : url.hostname;
-    return `${url.protocol}//${host}:${url.port || (url.protocol === "https:" ? "443" : "80")}`;
-  } catch {
-    return origin;
-  }
-}
-
-function run(file: string, args: string[], env: NodeJS.ProcessEnv): Promise<string> {
-  return new Promise((resolve, reject) => {
-    execFile(file, args, { env, timeout: 30_000, maxBuffer: 1 << 20 }, (error, stdout, stderr) => {
-      if (error) {
-        const detail = String(stderr).trim().split("\n").at(-1) || error.message;
-        reject(new Error(detail));
-      } else {
-        resolve(String(stdout));
-      }
-    });
-  });
 }

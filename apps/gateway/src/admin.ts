@@ -1,6 +1,4 @@
 import { existsSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
 import type { AdminConfig, AdminStatus, DeviceInfo, T3TargetStatus } from "@hark/core/wire";
 import { Hono } from "hono";
 import QRCode from "qrcode";
@@ -8,11 +6,12 @@ import QRCode from "qrcode";
 import { createPairingCode, revokeDevice } from "./devices.ts";
 import { type Gateway, GatewayError } from "./gateway.ts";
 import type { Env } from "./server.ts";
+import { type AccessLevel, revokeToken } from "./t3.ts";
+import { selectTarget, versionSupported } from "./t3-locate.ts";
 import { type ListenStatus, parseListen, runDoctor } from "./service.ts";
 import {
   type Config,
   configPath,
-  discoverT3Origin,
   InvalidFileError,
   parseConfig,
   readConfigFile,
@@ -65,35 +64,35 @@ const EDITABLE = new Set([
   "t3Target",
 ]);
 
-/** The T3 Code part of the status, before locating targets (step 3 of the desktop spec). */
-function t3Status(deps: AdminDeps): AdminStatus["t3"] {
+/** The T3 Code part of the status. Targets are located at most every 2 seconds. */
+async function t3Status(deps: AdminDeps): Promise<AdminStatus["t3"]> {
   const { gateway } = deps;
   const config = gateway.config;
-  const home = config.t3Home ?? deps.env.T3CODE_HOME ?? join(homedir(), ".t3");
-  const origin = discoverT3Origin({ ...deps.env, T3CODE_HOME: home });
-  const target: T3TargetStatus = {
-    id: "native",
-    kind: "native",
-    label: "This computer",
-    running: origin !== null,
-    serverVersion: null,
-    supported: true,
-    selfSignIn: false,
-  };
+  const targets = await gateway.targets(2_000);
+  const selected = selectTarget(targets, config.t3Target);
   const grant = gateway.credentials.read().t3;
   const signedIn = grant !== null && Date.parse(grant.expiresAt) > Date.now();
+  const native = targets.find((target) => target.kind === "native");
   return {
-    targets: [target],
-    selected: "native",
-    installed: existsSync(home),
+    targets: targets.map((target): T3TargetStatus => ({
+      id: target.id,
+      kind: target.kind,
+      label: target.label,
+      running: target.running,
+      serverVersion: target.serverVersion,
+      supported: versionSupported(target.serverVersion),
+      selfSignIn: target.cli !== null,
+    })),
+    selected: selected?.id ?? null,
+    installed: native ? existsSync(native.home) : false,
     signedIn,
     access: grant?.access ?? null,
     expiresAt: grant?.expiresAt ?? null,
-    renews: false,
+    renews: gateway.renews() && Boolean(selected?.cli),
   };
 }
 
-export function adminStatus(deps: AdminDeps): AdminStatus {
+export async function adminStatus(deps: AdminDeps): Promise<AdminStatus> {
   const { gateway } = deps;
   const store = gateway.credentials;
   const file = store.readFile();
@@ -104,7 +103,7 @@ export function adminStatus(deps: AdminDeps): AdminStatus {
     version: VERSION,
     home: gateway.home,
     listen: deps.listen(),
-    t3: t3Status(deps),
+    t3: await t3Status(deps),
     openai: { configured: key !== null, source: key?.source ?? null, hint: keyHint(key?.key) },
     secrets: {
       store: store.store,
@@ -169,7 +168,24 @@ export function adminRoutes(deps: AdminDeps): Hono<Env> {
   const { gateway } = deps;
   const admin = new Hono<Env>();
 
-  admin.get("/status", (c) => c.json(adminStatus(deps)));
+  admin.get("/status", async (c) => c.json(await adminStatus(deps)));
+
+  admin.post("/t3/sign-in", async (c) => {
+    const body = await jsonBody(c);
+    const result = await gateway.signIn({
+      access: body.access as AccessLevel,
+      ...(typeof body.target === "string" ? { target: body.target } : {}),
+      ...(typeof body.code === "string" && body.code.trim() ? { code: body.code } : {}),
+    });
+    return c.json({ access: result.access, expiresAt: result.expiresAt });
+  });
+
+  admin.post("/t3/sign-out", async (c) => {
+    const grant = gateway.credentials.read().t3;
+    if (grant) await revokeToken(grant.origin, grant.accessToken, deps.fetchImpl);
+    gateway.credentials.writeSecrets({ t3: null });
+    return c.body(null, 204);
+  });
 
   admin.put("/openai-key", async (c) => {
     const body = await jsonBody(c);

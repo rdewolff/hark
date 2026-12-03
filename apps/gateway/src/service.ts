@@ -5,24 +5,44 @@ import { createAdaptorServer } from "@hono/node-server";
 import type { DoctorCheck, DoctorResult, ListenError } from "@hark/core/wire";
 import type { Hono } from "hono";
 
-import { Gateway } from "./gateway.ts";
+import { Gateway, GatewayError } from "./gateway.ts";
 import { log } from "./log.ts";
 import { createApp, type Env } from "./server.ts";
 import {
   acquireGatewayLock,
   type Config,
   CredentialStore,
-  discoverT3Origin,
+  configPath,
   GatewayBlockedError,
   type GatewayLock,
   harkHome,
   InvalidFileError,
   loadConfig,
+  readConfigFile,
   readLock,
   type Sealer,
   VERSION,
+  writeFileAtomic,
 } from "./state.ts";
-import { discover, T3Client } from "./t3.ts";
+import { createLocalSignInCode, type LocalSignInCode } from "./local-t3.ts";
+import {
+  type AccessLevel,
+  ACCESS_LEVELS,
+  discover,
+  login,
+  revokeToken,
+  T3AuthError,
+  T3Client,
+  type T3Grant,
+} from "./t3.ts";
+import {
+  defaultRun,
+  locateT3,
+  type Run,
+  selectTarget,
+  type T3Target,
+  versionSupported,
+} from "./t3-locate.ts";
 
 /**
  * The operations `hark` and the desktop app share. They return values and throw; they never
@@ -35,6 +55,11 @@ export interface HarkContext {
   env: NodeJS.ProcessEnv;
   config: Config;
   credentials: CredentialStore;
+  /** Runs `t3`, `tailscale` and `wsl.exe`; tests pass a fake. */
+  run?: Run;
+  platform?: NodeJS.Platform;
+  /** Already located targets, to skip locating again. */
+  targets?: T3Target[];
   fetchImpl?: typeof fetch;
   /** Whether the web app is built, for the doctor's last lines. */
   webBuilt?: boolean;
@@ -44,6 +69,134 @@ export interface HarkContext {
 export function cliContext(env: NodeJS.ProcessEnv = process.env): HarkContext {
   const home = harkHome(env);
   return { home, env, config: loadConfig(home), credentials: new CredentialStore(home) };
+}
+
+/** Every T3 Code Hark could control, as seen from this context. */
+export function locate(context: HarkContext): Promise<T3Target[]> {
+  return locateT3({
+    env: context.env,
+    platform: context.platform ?? process.platform,
+    config: context.config,
+    run: context.run ?? defaultRun,
+    ...(context.fetchImpl ? { fetchImpl: context.fetchImpl } : {}),
+  });
+}
+
+// ---------------------------------------------------------------------------
+// sign-in
+
+/** Crockford base32, 8 characters: a Hark pairing code (for phones), not a T3 Code one. */
+const HARK_PAIRING_CODE = /^[0-9A-HJKMNP-TV-Z]{8}$/;
+
+function looksLikeHarkCode(code: string): boolean {
+  const normalized = code
+    .toUpperCase()
+    .replace(/[\s-]/g, "")
+    .replace(/O/g, "0")
+    .replace(/[IL]/g, "1");
+  return HARK_PAIRING_CODE.test(normalized);
+}
+
+/**
+ * Signs Hark in to T3 Code. Without a code, T3 Code's own `t3` command issues one, so the user
+ * sees no code at all. Throws `GatewayError`s with the codes the setup screen explains.
+ */
+export async function signIn(
+  context: HarkContext,
+  request: { access: AccessLevel; target?: string; code?: string },
+): Promise<{ access: AccessLevel; expiresAt: string; t3Target: string | null }> {
+  if (!ACCESS_LEVELS.includes(request.access))
+    throw new GatewayError(
+      "bad_request",
+      `access must be one of ${ACCESS_LEVELS.join(", ")}.`,
+      400,
+    );
+  const code = request.code?.trim();
+  if (code && looksLikeHarkCode(code))
+    throw new GatewayError(
+      "t3_wrong_code_kind",
+      "That is a Hark pairing code, for phones. This field needs a code from T3 Code.",
+      400,
+    );
+
+  // 1. The target.
+  const targets = context.targets ?? (await locate(context));
+  const target = request.target
+    ? (targets.find((candidate) => candidate.id === request.target) ?? null)
+    : selectTarget(targets, context.config.t3Target);
+  if (!target?.running || !target.origin) {
+    if (target?.kind === "native" && !existsSync(target.home))
+      throw new GatewayError("t3_not_installed", "T3 Code isn't on this computer yet.", 409);
+    throw new GatewayError("t3_not_running", "Open T3 Code. This step continues by itself.", 409);
+  }
+  if (!versionSupported(target.serverVersion))
+    throw new GatewayError(
+      "t3_too_old",
+      `T3 Code ${target.serverVersion} is too old. Hark needs 0.1.13 or newer. Update T3 Code, then come back.`,
+      409,
+    );
+
+  // 2. A code from `t3`, unless one was given.
+  let local: LocalSignInCode | undefined;
+  let pairingCode = code;
+  if (!pairingCode) {
+    if (!target.cli)
+      throw new GatewayError(
+        "t3_cli_missing",
+        "Hark couldn't find T3 Code's `t3` command, so it needs a code this once.",
+        409,
+      );
+    try {
+      local = await createLocalSignInCode(target.cli, context.run ?? defaultRun, {
+        env: context.env,
+        home: target.home,
+      });
+    } catch (error) {
+      throw new GatewayError("t3_cli_failed", (error as Error).message, 502);
+    }
+    pairingCode = local.code;
+  }
+
+  // 3. The sign-in itself.
+  let grant: T3Grant;
+  try {
+    grant = await login({
+      origin: target.origin,
+      pairingCode,
+      access: request.access,
+      ...(context.fetchImpl ? { fetchImpl: context.fetchImpl } : {}),
+    });
+  } catch (error) {
+    await local?.revoke();
+    if (error instanceof T3AuthError)
+      throw new GatewayError(
+        "t3_refused",
+        error.message.replace(/^T3 Code did not approve the sign-in: /, ""),
+        400,
+      );
+    throw new GatewayError("t3_not_running", (error as Error).message, 502);
+  }
+
+  // 4. Store it, and end the one it replaces.
+  const previous = context.credentials.read().t3;
+  try {
+    context.credentials.update((current) => ({ ...current, t3: grant }));
+  } catch (error) {
+    await revokeToken(grant.origin, grant.accessToken, context.fetchImpl);
+    if ((error as Error).name === "SealError")
+      throw new GatewayError("keychain_failed", "Hark couldn't save to the system keychain.", 500);
+    throw error;
+  }
+  if (previous && previous.accessToken !== grant.accessToken)
+    await revokeToken(previous.origin, previous.accessToken, context.fetchImpl);
+
+  // 5. Remember which T3 Code voice controls.
+  const t3Target = target.id === "native" ? null : target.id;
+  if (t3Target !== context.config.t3Target) {
+    const raw = readConfigFile(context.home);
+    writeFileAtomic(configPath(context.home), `${JSON.stringify({ ...raw, t3Target }, null, 2)}\n`);
+  }
+  return { access: request.access, expiresAt: grant.expiresAt, t3Target };
 }
 
 // ---------------------------------------------------------------------------
@@ -93,7 +246,9 @@ export async function runDoctor(context: HarkContext): Promise<DoctorResult> {
 
   let origin: string | undefined;
   try {
-    const found = credentials.t3?.origin ?? config.t3Origin ?? discoverT3Origin(env);
+    const targets = context.targets ?? (await locate(context));
+    const live = selectTarget(targets, config.t3Target);
+    const found = config.t3Origin ?? live?.origin ?? credentials.t3?.origin ?? null;
     if (!found)
       throw new Error(
         "No running T3 Code server found. Start T3 Code, or pass --origin http://host:port.",
@@ -200,6 +355,9 @@ export interface StartOptions {
   sealer?: Sealer;
   /** Test hook: how long to wait before taking over a lock whose holder looks asleep. */
   staleLockWaitMs?: number;
+  /** Runs `t3`, `tailscale` and `wsl.exe`; tests pass a fake. */
+  run?: Run;
+  platform?: NodeJS.Platform;
   /** Test hooks. */
   persist?: boolean;
   fetchImpl?: typeof fetch;
@@ -380,6 +538,8 @@ async function startLocked(
     instance,
     ...(options.sealer ? { sealer: options.sealer } : {}),
     preferStoredKey: options.host === "app",
+    ...(options.run ? { run: options.run } : {}),
+    ...(options.platform ? { platform: options.platform } : {}),
     ...(options.persist === undefined ? {} : { persist: options.persist }),
     ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
   });

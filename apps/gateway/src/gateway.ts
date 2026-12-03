@@ -13,12 +13,13 @@ import {
   CredentialStore,
   type Device,
   type Sealer,
-  discoverT3Origin,
   harkHome,
   StateStore,
   VERSION,
 } from "./state.ts";
-import { T3AuthError, T3Client, T3UnreachableError } from "./t3.ts";
+import { type HarkContext, signIn } from "./service.ts";
+import { type AccessLevel, T3AuthError, T3Client, T3UnreachableError } from "./t3.ts";
+import { defaultRun, locateT3, type Run, selectTarget, type T3Target } from "./t3-locate.ts";
 import { Threads } from "./threads.ts";
 import { backendTools, toolPolicy, truncate } from "./tools.ts";
 
@@ -70,6 +71,9 @@ export interface GatewayOptions {
   preferStoredKey?: boolean;
   /** Fixed by `startGateway`, which writes it into the lock before the gateway exists. */
   instance?: string;
+  /** Runs `t3` and `wsl.exe` for locating T3 Code and renewing the sign-in; tests pass a fake. */
+  run?: Run;
+  platform?: NodeJS.Platform;
   home?: string;
   env?: NodeJS.ProcessEnv;
   persist?: boolean;
@@ -83,6 +87,9 @@ export type { GatewaySnapshot } from "@hark/core/wire";
 const SEED_TURNS = 20;
 const SEED_SUMMARY_CHARS = 1_500;
 const EXPIRY_WARNING_MS = 7 * 86_400_000;
+const RENEW_EVERY_MS = 6 * 3_600_000;
+/** How long a located T3 Code origin is trusted before looking again. */
+const LOCATE_TTL_MS = 30_000;
 
 /** The desktop app's own window, which needs no pairing. Not stored, and cannot be revoked. */
 export const LOCAL_DEVICE: Device = {
@@ -106,6 +113,10 @@ export class Gateway {
   /** Call setups run one at a time, so two quick taps cannot leave a call running unseen. */
   private setup: Promise<unknown> = Promise.resolve();
   private revocationTimer: ReturnType<typeof setInterval> | undefined;
+  private renewalTimer: ReturnType<typeof setInterval> | undefined;
+  private located: { targets: T3Target[]; at: number } | undefined;
+  private locating: Promise<T3Target[]> | undefined;
+  private renewing: Promise<void> | undefined;
   private client: { key: string; client: T3Client } | undefined;
   private authNoticeAt = 0;
   private readonly env: NodeJS.ProcessEnv;
@@ -169,25 +180,140 @@ export class Gateway {
     if (!grant) throw new T3AuthError("Hark is not signed in to T3 Code. Run `hark login`.");
     if (Date.parse(grant.expiresAt) <= Date.now())
       throw new T3AuthError("The T3 Code sign-in expired. Run `hark login`.");
-    const origin = this.config.t3Origin ?? grant.origin ?? discoverT3Origin(this.env);
+    const origin = this.t3Origin();
     if (!origin)
       throw new T3UnreachableError("No T3 Code server found. Start T3 Code or set t3Origin.");
     const key = `${origin} ${grant.accessToken}`;
     if (this.client?.key !== key) {
       this.client = {
         key,
-        client: new T3Client(origin, grant.accessToken, this.options.fetchImpl),
+        client: new T3Client(origin, grant.accessToken, this.dropOnFailure()),
       };
     }
     return this.client.client;
+  }
+
+  /** A fetch that forgets the located origin when T3 Code stops answering there. */
+  private dropOnFailure(): typeof fetch {
+    const fetchImpl = this.options.fetchImpl ?? fetch;
+    return (input, init) =>
+      fetchImpl(input, init).catch((error: unknown) => {
+        const name = (error as Error).name;
+        if (name !== "AbortError" && name !== "TimeoutError") this.located = undefined;
+        throw error;
+      });
+  }
+
+  /**
+   * T3 Code's origin, resolved live: `config.t3Origin`; the selected running target; the origin
+   * stored with the grant. A T3 Code that moved port, or a WSL address that changed, is found.
+   */
+  t3Origin(): string | null {
+    if (this.config.t3Origin) return this.config.t3Origin;
+    if (!this.located || Date.now() - this.located.at > LOCATE_TTL_MS) void this.targets();
+    const selected = this.located ? selectTarget(this.located.targets, this.config.t3Target) : null;
+    if (selected?.running && selected.origin) return selected.origin;
+    return this.safeCredentials()?.t3?.origin ?? null;
+  }
+
+  /** Every T3 Code Hark could control, located at most every `maxAgeMs`. */
+  targets(maxAgeMs = LOCATE_TTL_MS): Promise<T3Target[]> {
+    if (this.located && Date.now() - this.located.at < maxAgeMs)
+      return Promise.resolve(this.located.targets);
+    this.locating ??= locateT3({
+      env: this.env,
+      platform: this.options.platform ?? process.platform,
+      config: this.config,
+      run: this.run,
+      ...(this.options.fetchImpl ? { fetchImpl: this.options.fetchImpl } : {}),
+    })
+      .then((targets) => {
+        this.located = { targets, at: Date.now() };
+        return targets;
+      })
+      .finally(() => {
+        this.locating = undefined;
+      });
+    return this.locating;
+  }
+
+  get run(): Run {
+    return this.options.run ?? defaultRun;
+  }
+
+  /** What `signIn` and the doctor work on: this gateway's files and runner. */
+  context(): HarkContext {
+    return {
+      home: this.home,
+      env: this.env,
+      config: this.config,
+      credentials: this.credentials,
+      run: this.run,
+      platform: this.options.platform ?? process.platform,
+      ...(this.options.fetchImpl ? { fetchImpl: this.options.fetchImpl } : {}),
+    };
+  }
+
+  /** Signs in again (`signIn`), and takes the target it chose. */
+  async signIn(request: { access: AccessLevel; target?: string; code?: string }) {
+    const result = await signIn({ ...this.context(), targets: await this.targets(2_000) }, request);
+    if (result.t3Target !== this.config.t3Target)
+      this.setConfig({ ...this.config, t3Target: result.t3Target });
+    this.located = undefined;
+    return result;
   }
 
   start(): void {
     this.milestones.start();
     this.revocationTimer = setInterval(() => this.endRevokedCall(), 15_000);
     this.revocationTimer.unref();
-    this.checkExpiry();
+    this.renewalTimer = setInterval(() => void this.renew(), RENEW_EVERY_MS);
+    this.renewalTimer.unref();
+    void this.renew();
     this.checkUnreadable();
+  }
+
+  /**
+   * Renews the T3 Code sign-in when it has an access level, ends within 7 days, renewal is on,
+   * and the selected T3 Code runs with a `t3` command. Silent on success; on failure the expiry
+   * warning, worded for the reader, and another try in 6 hours.
+   */
+  renew(): Promise<void> {
+    this.renewing ??= this.renewOnce().finally(() => {
+      this.renewing = undefined;
+    });
+    return this.renewing;
+  }
+
+  /** Whether the sign-in is renewed without the user. */
+  renews(): boolean {
+    const grant = this.safeCredentials()?.t3;
+    return Boolean(this.config.t3AutoRenew && grant?.access);
+  }
+
+  private async renewOnce(): Promise<void> {
+    const grant = this.safeCredentials()?.t3;
+    if (!grant) return;
+    const left = Date.parse(grant.expiresAt) - Date.now();
+    if (left >= EXPIRY_WARNING_MS) return;
+    if (!this.renews()) {
+      this.checkExpiry();
+      return;
+    }
+    try {
+      await this.signIn({ access: grant.access as AccessLevel });
+      log.info("Renewed the T3 Code sign-in.");
+    } catch (error) {
+      log.warn(`Could not renew the T3 Code sign-in: ${(error as Error).message}`);
+      const days = Math.max(1, Math.round(left / 86_400_000));
+      this.notice(
+        "warning",
+        "t3_renewal_failed",
+        left > 0
+          ? `The T3 Code sign-in expires in ${days} day${days === 1 ? "" : "s"}. Run \`hark login\` on the host to renew it.`
+          : "T3 Code sign-in expired. Run `hark login` on the host.",
+      );
+    }
   }
 
   /** A sealed secret that no longer opens (keychain entry deleted): say so; setup asks again. */
@@ -215,6 +341,7 @@ export class Gateway {
   async stop(): Promise<void> {
     this.milestones.stop();
     clearInterval(this.revocationTimer);
+    clearInterval(this.renewalTimer);
     await this.call?.close("shutdown");
     this.store.flush();
   }
@@ -290,7 +417,7 @@ export class Gateway {
       version: VERSION,
       host: this.host,
       environment: {
-        origin: this.config.t3Origin ?? grant?.origin ?? discoverT3Origin(this.env),
+        origin: this.t3Origin(),
         signedIn: grant !== null && Date.parse(grant.expiresAt) > Date.now(),
         expiresAt: grant?.expiresAt ?? null,
         access: grant?.access ?? null,
@@ -374,6 +501,7 @@ export class Gateway {
 
     let tools;
     try {
+      if (!this.config.t3Origin) await this.targets();
       tools = await this.t3().listTools();
     } catch (error) {
       if (error instanceof T3AuthError)

@@ -151,6 +151,7 @@ describe("hark under a held lock", () => {
         {
           env: {
             PATH: process.env.PATH,
+            HOME: process.env.HOME,
             HARK_HOME: home,
             T3CODE_HOME: join(home, "no-t3"),
             HARK_LOG: "silent",

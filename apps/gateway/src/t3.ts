@@ -356,6 +356,33 @@ export async function discover(origin: string, fetchImpl: Fetch = fetch): Promis
 
 const base64url = (bytes: Buffer) => bytes.toString("base64url");
 
+/**
+ * Ends a token at T3 Code (`POST <issuer>/oauth/mcp/revoke`), so its Sharing & access list does
+ * not fill with dead entries. Any failure is ignored: the token expires by itself anyway.
+ */
+export async function revokeToken(
+  origin: string,
+  token: string,
+  fetchImpl: Fetch = fetch,
+): Promise<void> {
+  try {
+    let issuer = origin;
+    try {
+      issuer = (await discover(origin, fetchImpl)).issuer;
+    } catch {
+      // the origin is the issuer on every T3 Code so far
+    }
+    await fetchImpl(`${issuer}/oauth/mcp/revoke`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ token }),
+      signal: AbortSignal.timeout(5_000),
+    });
+  } catch {
+    // ignored
+  }
+}
+
 export interface LoginOptions {
   origin: string;
   /** Approve with a pairing code from `t3 auth pairing create` instead of the browser. */

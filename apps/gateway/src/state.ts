@@ -649,15 +649,3 @@ export class StateStore {
     }
   }
 }
-
-// ---------------------------------------------------------------------------
-// T3 Code discovery
-
-/** The running T3 Code server writes its address to `$T3CODE_HOME/userdata/server-runtime.json`. */
-export function discoverT3Origin(env: NodeJS.ProcessEnv = process.env): string | null {
-  const t3Home = env.T3CODE_HOME ?? join(homedir(), ".t3");
-  const runtime = readJson(join(t3Home, "userdata", "server-runtime.json")) as
-    | { origin?: unknown }
-    | undefined;
-  return typeof runtime?.origin === "string" ? runtime.origin : null;
-}
