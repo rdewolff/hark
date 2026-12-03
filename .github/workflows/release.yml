@@ -1,0 +1,218 @@
+name: Release
+
+# On a v* tag: build the desktop app for macOS and Windows and the gateway tarball, then create a
+# DRAFT release with every artifact. A person installs both from the draft, runs the checks of
+# SPEC-DESKTOP.md §15 marked "each release", then publishes; only then do installed apps update.
+#
+# Credentials come only from these secrets and variables (SPEC-DESKTOP.md §12.3):
+#   macOS:   secrets CSC_LINK, CSC_KEY_PASSWORD, APPLE_API_KEY_P8, APPLE_API_KEY_ID,
+#            APPLE_API_ISSUER; variable APPLE_TEAM_ID
+#   Windows: secrets AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET; variables
+#            AZURE_TRUSTED_SIGNING_ENDPOINT, AZURE_TRUSTED_SIGNING_ACCOUNT_NAME,
+#            AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME, AZURE_TRUSTED_SIGNING_PUBLISHER_NAME
+# Without the macOS credentials nothing is drafted: an unsigned Mac app cannot update itself, so it
+# must never reach the update feed. Windows builds unsigned when its credentials are absent.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Checks and versions
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      mac_signing: ${{ steps.signing.outputs.mac }}
+      win_signing: ${{ steps.signing.outputs.win }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm check
+      - run: pnpm build
+      - name: The tag, VERSION and the package versions agree
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const tag = process.env.TAG.replace(/^v/, "");
+            const version = /VERSION = "([^"]+)"/.exec(fs.readFileSync("apps/gateway/src/state.ts", "utf8"))[1];
+            const packages = ["apps/gateway", "apps/web", "apps/desktop", "packages/core"].map(
+              (dir) => [dir, JSON.parse(fs.readFileSync(`${dir}/package.json`, "utf8")).version],
+            );
+            const wrong = [["VERSION", version], ...packages].filter(([, v]) => v !== tag);
+            if (wrong.length) {
+              console.error(`Tag ${tag} does not match: ${wrong.map(([n, v]) => `${n}=${v}`).join(", ")}`);
+              process.exit(1);
+            }
+            console.log(`All at ${tag}`);
+          '
+      - name: Which signing credentials exist
+        id: signing
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_ENDPOINT: ${{ vars.AZURE_TRUSTED_SIGNING_ENDPOINT }}
+        run: |
+          mac=false; win=false
+          if [ -n "$CSC_LINK" ] && [ -n "$APPLE_API_KEY_P8" ] && [ -n "$APPLE_API_KEY_ID" ] && [ -n "$APPLE_API_ISSUER" ]; then mac=true; fi
+          if [ -n "$AZURE_CLIENT_SECRET" ] && [ -n "$AZURE_ENDPOINT" ]; then win=true; fi
+          echo "mac=$mac" >> "$GITHUB_OUTPUT"
+          echo "win=$win" >> "$GITHUB_OUTPUT"
+          [ "$mac" = true ] || echo "::notice::No macOS signing credentials: the macOS app is not built and nothing is drafted."
+          [ "$win" = true ] || echo "::notice::No Windows signing credentials: the Windows installer is built unsigned."
+
+  mac:
+    name: macOS (universal, signed and notarized)
+    needs: check
+    if: needs.check.outputs.mac_signing == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build:desktop
+      - name: Build, sign and notarize
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+        run: |
+          key="$RUNNER_TEMP/apple-api-key.p8"
+          printf '%s' "$APPLE_API_KEY_P8" > "$key"
+          export APPLE_API_KEY="$key"
+          pnpm --filter @hark/desktop run dist --mac --universal
+          rm -f "$key"
+      - name: Verify the signature, notarization and the app
+        run: |
+          app="apps/desktop/release/mac-universal/Hark.app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          spctl --assess --type execute --verbose=4 "$app"
+          xcrun stapler validate "$app"
+          lipo -archs "$app/Contents/MacOS/Hark"
+          pnpm --filter @hark/desktop self-test "$PWD/$app/Contents/MacOS/Hark"
+          pnpm --filter @hark/desktop self-test "$PWD/$app/Contents/MacOS/Hark" --as-node
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac
+          if-no-files-found: error
+          path: |
+            apps/desktop/release/*.dmg
+            apps/desktop/release/*.zip
+            apps/desktop/release/*.blockmap
+            apps/desktop/release/latest-mac.yml
+
+  windows:
+    name: Windows (x64 NSIS)
+    needs: check
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build:desktop
+      - name: Build (signed when the Azure credentials exist)
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_TRUSTED_SIGNING_ENDPOINT: ${{ vars.AZURE_TRUSTED_SIGNING_ENDPOINT }}
+          AZURE_TRUSTED_SIGNING_ACCOUNT_NAME: ${{ vars.AZURE_TRUSTED_SIGNING_ACCOUNT_NAME }}
+          AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME: ${{ vars.AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME }}
+          AZURE_TRUSTED_SIGNING_PUBLISHER_NAME: ${{ vars.AZURE_TRUSTED_SIGNING_PUBLISHER_NAME }}
+        run: pnpm --filter @hark/desktop run dist --win nsis --x64
+      - name: Verify the signature
+        if: needs.check.outputs.win_signing == 'true'
+        shell: pwsh
+        run: |
+          Get-ChildItem apps/desktop/release/*.exe | ForEach-Object {
+            $signature = Get-AuthenticodeSignature $_.FullName
+            if ($signature.Status -ne "Valid") { throw "$($_.Name): $($signature.Status)" }
+          }
+      - name: Self-test
+        shell: bash
+        run: |
+          pnpm --filter @hark/desktop self-test "$PWD/apps/desktop/release/win-unpacked/Hark.exe"
+          pnpm --filter @hark/desktop self-test "$PWD/apps/desktop/release/win-unpacked/Hark.exe" --as-node
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          if-no-files-found: error
+          path: |
+            apps/desktop/release/*.exe
+            apps/desktop/release/*.blockmap
+            apps/desktop/release/latest.yml
+
+  gateway:
+    name: Gateway tarball
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm --filter @hark/gateway pack --pack-destination "$PWD/out"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gateway
+          if-no-files-found: error
+          path: out/*.tgz
+
+  draft:
+    name: Draft release
+    needs: [check, mac, windows, gateway]
+    if: needs.check.outputs.mac_signing == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Create the draft (never published here)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          ls -la artifacts
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+            --title "Hark ${TAG#v}" --notes "Draft: install both apps and run the release checks before publishing." \
+            artifacts/*

@@ -12,6 +12,7 @@ import { Boot } from "./boot.ts";
 import { CallTracker } from "./calls.ts";
 import { SleepBlocker } from "./power.ts";
 import { Presence } from "./presence.ts";
+import { Updates } from "./updates.ts";
 import { registerBridge } from "./ipc.ts";
 import { logFileSink } from "./logfile.ts";
 import { applyPatch, PrefsStore } from "./prefs.ts";
@@ -141,7 +142,21 @@ async function start(): Promise<void> {
     if (name === "start") showWindow(window);
     window?.webContents.send("hark:call.command", name);
   };
-  const updates = (): UpdateState => ({ status: "off" });
+  /** End the call, flush state, close the listener, release the lock: at most 5 seconds. */
+  const shutdown = async () => {
+    if (stopped) return;
+    const cap = new Promise((resolve) => setTimeout(resolve, 5_000));
+    await Promise.race([boot.stop(), cap]);
+    stopped = true;
+  };
+  const updates = new Updates({
+    enabled: app.isPackaged && !selfTest && !e2e && !process.env.HARK_NO_UPDATES,
+    inCall: () => calls.inCall,
+    beforeInstall: async () => {
+      quitting = true;
+      await shutdown();
+    },
+  });
   const presence = selfTest
     ? undefined
     : new Presence({
@@ -153,7 +168,11 @@ async function start(): Promise<void> {
         trayDir: join(here, "tray"),
         manageLoginItem: app.isPackaged,
         notify: !e2e,
-        updates: { ready: () => false, install: () => {}, check: () => {} },
+        updates: {
+          ready: () => updates.ready,
+          install: () => void updates.install().catch((error: Error) => log.warn(error.message)),
+          check: () => void updates.check(),
+        },
       });
 
   const prefsView = (): DesktopPrefs => {
@@ -196,7 +215,11 @@ async function start(): Promise<void> {
         return prefsView();
       },
     },
-    updates: { get: updates, check: async () => updates(), install: async () => {} },
+    updates: {
+      get: () => updates.state,
+      check: () => updates.check(),
+      install: () => updates.install(),
+    },
     app: {
       relaunch: () => {
         app.relaunch();
@@ -229,16 +252,18 @@ async function start(): Promise<void> {
     return;
   }
 
-  // Quit: end the call, flush state, close the listener, release the lock; at most 5 seconds.
+  updates.onChange((state: UpdateState) => {
+    window?.webContents.send("hark:updates.changed", state);
+    presence?.refresh();
+  });
+  updates.start();
+
+  // Quit: the shutdown sequence first, whatever asked to quit (tray, menu, Cmd+Q, an update).
   app.on("before-quit", (event) => {
     quitting = true;
     if (stopped) return;
     event.preventDefault();
-    const cap = new Promise((resolve) => setTimeout(resolve, 5_000));
-    void Promise.race([boot.stop(), cap]).finally(() => {
-      stopped = true;
-      app.quit();
-    });
+    void shutdown().finally(() => app.quit());
   });
   app.on("will-quit", () => presence?.destroy());
   app.on("activate", () => showWindow(window));
