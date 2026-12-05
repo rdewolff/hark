@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { posix, win32 } from "node:path";
@@ -69,9 +69,14 @@ export const defaultRun: Run = (file, args, options) =>
     child.stderr.on("data", (chunk: string) => {
       if (stderr.length < OUTPUT_CAP) stderr += chunk.slice(0, OUTPUT_CAP - stderr.length);
     });
+    // On a timeout the wait ends here, not at "close": a wrapper's own child can keep the pipes
+    // open long after the wrapper is killed.
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill();
+      killTree(child);
+      child.stdout.destroy();
+      child.stderr.destroy();
+      reject(new Error(`${file} did not finish in ${options.timeoutMs / 1000} s`));
     }, options.timeoutMs);
     child.on("error", (error) => {
       clearTimeout(timer);
@@ -79,12 +84,29 @@ export const defaultRun: Run = (file, args, options) =>
     });
     child.on("close", (code) => {
       clearTimeout(timer);
-      if (timedOut) reject(new Error(`${file} did not finish in ${options.timeoutMs / 1000} s`));
-      else resolve({ code: code ?? 1, stdout, stderr });
+      if (!timedOut) resolve({ code: code ?? 1, stdout, stderr });
     });
     child.stdin.on("error", () => {});
     child.stdin.end(options.input ?? "");
   });
+
+/** Ends a child that ran out of time, and on Windows what it started (`cmd.exe /c t3.cmd`). */
+function killTree(child: ChildProcess): void {
+  if (process.platform === "win32" && child.pid) {
+    try {
+      spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
+        stdio: "ignore",
+        windowsHide: true,
+      })
+        .on("error", () => child.kill())
+        .unref();
+      return;
+    } catch {
+      // fall through to a plain kill
+    }
+  }
+  child.kill("SIGKILL");
+}
 
 // ---------------------------------------------------------------------------
 // Paths
@@ -476,6 +498,58 @@ export async function listWslDistros(
   } catch {
     return [];
   }
+}
+
+/** Two origins name the same server (`localhost` is `127.0.0.1`). */
+export function sameOrigin(a: string | null, b: string): boolean {
+  const normalize = (origin: string) => {
+    try {
+      const url = new URL(origin);
+      const host = url.hostname === "localhost" ? "127.0.0.1" : url.hostname;
+      return `${url.protocol}//${host}:${url.port || (url.protocol === "https:" ? "443" : "80")}`;
+    } catch {
+      return origin;
+    }
+  };
+  return a !== null && normalize(a) === normalize(b);
+}
+
+/** Whether an address is on this computer. */
+export function isLoopbackOrigin(origin: string): boolean {
+  try {
+    const host = new URL(origin).hostname.replace(/^\[|\]$/g, "");
+    return host === "localhost" || host === "::1" || /^127(?:\.\d{1,3}){3}$/.test(host);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether a sign-in was made with a T3 Code on this computer: at a loopback address, or with a
+ * target chosen at sign-in (WSL, whose address changes). Only such a sign-in follows T3 Code to a
+ * new port and is renewed with the local `t3` command.
+ */
+export function signedInLocally(grantOrigin: string, t3Target: string | null): boolean {
+  return t3Target !== null || isLoopbackOrigin(grantOrigin);
+}
+
+/**
+ * T3 Code's address: `config.t3Origin`; for a sign-in made on this computer, where the selected
+ * T3 Code runs now; else the address the sign-in was made at.
+ */
+export function resolveT3Origin(input: {
+  configured: string | null;
+  grantOrigin: string | null;
+  targets: readonly T3Target[] | null;
+  t3Target: string | null;
+}): string | null {
+  if (input.configured) return input.configured;
+  const { grantOrigin } = input;
+  if (input.targets && (!grantOrigin || signedInLocally(grantOrigin, input.t3Target))) {
+    const selected = selectTarget(input.targets, input.t3Target);
+    if (selected?.running && selected.origin) return selected.origin;
+  }
+  return grantOrigin;
 }
 
 /** `config.t3Target`, or the native target when it runs, or the only running one. */

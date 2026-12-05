@@ -19,7 +19,14 @@ import {
 } from "./state.ts";
 import { type HarkContext, signIn } from "./service.ts";
 import { type AccessLevel, T3AuthError, T3Client, T3UnreachableError } from "./t3.ts";
-import { defaultRun, locateT3, type Run, selectTarget, type T3Target } from "./t3-locate.ts";
+import {
+  defaultRun,
+  locateT3,
+  resolveT3Origin,
+  type Run,
+  signedInLocally,
+  type T3Target,
+} from "./t3-locate.ts";
 import { Threads } from "./threads.ts";
 import { backendTools, toolPolicy, truncate } from "./tools.ts";
 
@@ -205,15 +212,19 @@ export class Gateway {
   }
 
   /**
-   * T3 Code's origin, resolved live: `config.t3Origin`; the selected running target; the origin
-   * stored with the grant. A T3 Code that moved port, or a WSL address that changed, is found.
+   * T3 Code's origin, resolved live (`resolveT3Origin`): `config.t3Origin`; for a sign-in made on
+   * this computer, the selected running target, so a T3 Code that moved port or a WSL address that
+   * changed is found; else the origin stored with the grant.
    */
   t3Origin(): string | null {
     if (this.config.t3Origin) return this.config.t3Origin;
     if (!this.located || Date.now() - this.located.at > LOCATE_TTL_MS) void this.targets();
-    const selected = this.located ? selectTarget(this.located.targets, this.config.t3Target) : null;
-    if (selected?.running && selected.origin) return selected.origin;
-    return this.safeCredentials()?.t3?.origin ?? null;
+    return resolveT3Origin({
+      configured: null,
+      grantOrigin: this.safeCredentials()?.t3?.origin ?? null,
+      targets: this.located?.targets ?? null,
+      t3Target: this.config.t3Target,
+    });
   }
 
   /** Every T3 Code Hark could control, located at most every `maxAgeMs`. */
@@ -285,10 +296,18 @@ export class Gateway {
     return this.renewing;
   }
 
-  /** Whether the sign-in is renewed without the user. */
+  /**
+   * Whether the sign-in is renewed without the user: only one made with a T3 Code on this
+   * computer, whose `t3` command can issue the next one.
+   */
   renews(): boolean {
     const grant = this.safeCredentials()?.t3;
-    return Boolean(this.config.t3AutoRenew && grant?.access);
+    return Boolean(
+      this.config.t3AutoRenew &&
+      grant?.access &&
+      !this.config.t3Origin &&
+      signedInLocally(grant.origin, this.config.t3Target),
+    );
   }
 
   private async renewOnce(): Promise<void> {
@@ -301,7 +320,11 @@ export class Gateway {
       return;
     }
     try {
-      await this.signIn({ access: grant.access as AccessLevel });
+      // With the T3 Code the sign-in was made with, never another one that happens to run.
+      await this.signIn({
+        access: grant.access as AccessLevel,
+        target: this.config.t3Target ?? "native",
+      });
       log.info("Renewed the T3 Code sign-in.");
     } catch (error) {
       log.warn(`Could not renew the T3 Code sign-in: ${(error as Error).message}`);

@@ -235,6 +235,21 @@ describe("renewal", () => {
     ]);
   });
 
+  it("does not renew a sign-in made at another computer's address", async () => {
+    storeGrant(3);
+    new CredentialStore(home, fakeSealer()).update((c) => ({
+      ...c,
+      t3: { ...c.t3!, origin: "http://100.64.0.7:3773" },
+    }));
+    await start();
+    expect(running!.gateway.renews()).toBe(false);
+    await running!.gateway.renew();
+    // The local T3 Code runs and has a `t3` command, and is left alone.
+    expect(t3.signIn.approvals).toEqual([]);
+    expect(running!.gateway.credentials.read().t3?.accessToken).toBe("old-token");
+    expect(running!.gateway.t3Origin()).toBe("http://100.64.0.7:3773");
+  });
+
   it("warns as before when renewal is off", async () => {
     storeGrant(3);
     writeFileSync(join(home, "config.json"), JSON.stringify({ t3AutoRenew: false }));

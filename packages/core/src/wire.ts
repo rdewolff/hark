@@ -112,7 +112,7 @@ export interface ErrorBody {
 // ---------------------------------------------------------------------------
 // Admin API (`/v1/admin/*`): answered only to the desktop app's own window.
 
-export type ListenError = "in_use" | "denied" | null;
+export type ListenError = "in_use" | "denied" | "unavailable" | null;
 
 export interface T3TargetStatus {
   /** "native", "wsl:Ubuntu", "wsl:default" */

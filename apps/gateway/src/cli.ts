@@ -10,21 +10,7 @@ import { cliContext, parseListen, runDoctor, startGateway } from "./service.ts";
 import { CredentialStore, GatewayBlockedError, harkHome, loadConfig, VERSION } from "./state.ts";
 import { createLocalSignInCode, type LocalSignInCode } from "./local-t3.ts";
 import { ACCESS_LEVELS, type AccessLevel, login, revokeToken, type T3Grant } from "./t3.ts";
-import { defaultRun, locateT3, selectTarget } from "./t3-locate.ts";
-
-/** Two origins name the same server (`localhost` is `127.0.0.1`). */
-function sameOrigin(a: string | null, b: string): boolean {
-  const normalize = (origin: string) => {
-    try {
-      const url = new URL(origin);
-      const host = url.hostname === "localhost" ? "127.0.0.1" : url.hostname;
-      return `${url.protocol}//${host}:${url.port || (url.protocol === "https:" ? "443" : "80")}`;
-    } catch {
-      return origin;
-    }
-  };
-  return a !== null && normalize(a) === normalize(b);
-}
+import { defaultRun, locateT3, sameOrigin, selectTarget } from "./t3-locate.ts";
 
 const HELP = `hark ${VERSION} — real-time voice control for T3 Code
 
@@ -63,11 +49,14 @@ function webRoot(): string | undefined {
 }
 
 function openBrowser(url: string): void {
+  // The address comes from T3 Code's discovery document: only a web address is opened, and on
+  // Windows never through cmd.exe, which would read `&` in it as the start of another command.
+  if (!/^https?:\/\//i.test(url)) return;
   const [command, args] =
     process.platform === "darwin"
       ? ["open", [url]]
       : process.platform === "win32"
-        ? ["cmd", ["/c", "start", "", url]]
+        ? ["rundll32", ["url.dll,FileProtocolHandler", url]]
         : ["xdg-open", [url]];
   try {
     spawn(command, args as string[], { stdio: "ignore", detached: true })

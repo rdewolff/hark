@@ -8,7 +8,9 @@ import { createLocalSignInCode } from "../src/local-t3.ts";
 import {
   defaultRun,
   findT3Cli,
+  isLoopbackOrigin,
   locateNative,
+  resolveT3Origin,
   selectTarget,
   t3HomeFor,
   t3Invocation,
@@ -311,5 +313,53 @@ describe("versions and selection", () => {
       "native",
     );
     expect(selectTarget([target("native", false)], null)?.id).toBe("native");
+  });
+
+  it("knows an address on this computer", () => {
+    for (const origin of ["http://127.0.0.1:3773", "http://localhost:1", "http://[::1]:3773"])
+      expect(isLoopbackOrigin(origin)).toBe(true);
+    for (const origin of ["http://100.64.0.7:3773", "https://t3.example", "http://127.evil.test"])
+      expect(isLoopbackOrigin(origin)).toBe(false);
+  });
+
+  it("resolves T3 Code's address: configured, then where a local sign-in's T3 Code runs now", () => {
+    const targets = [target("native", true)];
+    const local = "http://127.0.0.1:9";
+    const resolve = (input: Partial<Parameters<typeof resolveT3Origin>[0]>) =>
+      resolveT3Origin({ configured: null, grantOrigin: local, targets, t3Target: null, ...input });
+    expect(resolve({ configured: "http://c" })).toBe("http://c");
+    // T3 Code moved port since the sign-in.
+    expect(resolve({})).toBe("http://x");
+    expect(resolve({ targets: [target("native", false)] })).toBe(local);
+    expect(resolve({ targets: null })).toBe(local);
+    expect(resolve({ grantOrigin: null })).toBe("http://x");
+  });
+
+  it("keeps a sign-in made at another computer's address there, whatever runs here", () => {
+    const targets = [target("native", true)];
+    const remote = "http://100.64.0.7:3773";
+    expect(
+      resolveT3Origin({ configured: null, grantOrigin: remote, targets, t3Target: null }),
+    ).toBe(remote);
+    // A WSL sign-in records its target, and its address changes: it follows the target.
+    expect(
+      resolveT3Origin({
+        configured: null,
+        grantOrigin: "http://172.20.0.2:3773",
+        targets: [target("native", false), target("wsl:Ubuntu", true)],
+        t3Target: "wsl:Ubuntu",
+      }),
+    ).toBe("http://x");
+  });
+});
+
+describe.skipIf(process.platform === "win32")("the runner's timeout", () => {
+  it("ends the wait even when the command's own child keeps the pipes open", async () => {
+    const started = Date.now();
+    const error = await defaultRun("/bin/sh", ["-c", "sleep 4 & wait"], { timeoutMs: 200 }).catch(
+      (e: unknown) => e,
+    );
+    expect((error as Error).message).toBe("/bin/sh did not finish in 0.2 s");
+    expect(Date.now() - started).toBeLessThan(2_000);
   });
 });

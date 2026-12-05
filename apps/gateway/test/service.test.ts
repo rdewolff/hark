@@ -91,6 +91,33 @@ describe("startGateway", () => {
     }
   });
 
+  it("the app runs without a listener when its address is not this computer's", async () => {
+    const home = mkdtempSync(join(tmpdir(), "hark-svc-"));
+    // 192.0.2.0/24 is reserved for documentation: no interface has it.
+    const app = await startGateway({
+      home,
+      env: {},
+      host: "app",
+      requireListen: false,
+      override: { listen: "192.0.2.1:3774" },
+      persist: false,
+    });
+    try {
+      expect(app.listen()).toEqual({ address: "192.0.2.1:3774", ok: false, error: "unavailable" });
+      // Two changes at once end with one listener, at the address asked for last.
+      const [, second] = await Promise.all([
+        app.relisten("127.0.0.1:0"),
+        app.relisten("127.0.0.1:0"),
+      ]);
+      expect(second.ok).toBe(true);
+      expect(app.listen()).toEqual(second);
+      const health = await fetch(`http://${second.address}/v1/health`);
+      expect(health.status).toBe(200);
+    } finally {
+      await app.stop();
+    }
+  });
+
   it("parses listen addresses", () => {
     expect(parseListen("127.0.0.1:3774")).toEqual({ host: "127.0.0.1", port: 3774 });
     expect(parseListen("4000")).toEqual({ host: "127.0.0.1", port: 4000 });

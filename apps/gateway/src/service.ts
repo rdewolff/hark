@@ -38,7 +38,9 @@ import {
 import {
   defaultRun,
   locateT3,
+  resolveT3Origin,
   type Run,
+  sameOrigin,
   selectTarget,
   type T3Target,
   versionSupported,
@@ -119,28 +121,44 @@ export async function signIn(
       400,
     );
 
-  // 1. The target.
+  // 1. The target. With `config.t3Origin` the gateway talks to that address and no other, so the
+  //    sign-in is made there: through the local T3 Code when that is its address, otherwise with
+  //    a code from the T3 Code that answers there.
   const targets = context.targets ?? (await locate(context));
-  const target = request.target
+  let target = request.target
     ? (targets.find((candidate) => candidate.id === request.target) ?? null)
     : selectTarget(targets, context.config.t3Target);
-  if (!target?.running || !target.origin) {
-    if (target?.kind === "native" && !existsSync(target.home))
-      throw new GatewayError("t3_not_installed", "T3 Code isn't on this computer yet.", 409);
-    throw new GatewayError("t3_not_running", "Open T3 Code. This step continues by itself.", 409);
+  const fixed = context.config.t3Origin?.replace(/\/$/, "") ?? null;
+  let origin: string;
+  if (fixed !== null && !(target?.running && sameOrigin(target.origin, fixed))) {
+    if (!code)
+      throw new GatewayError(
+        "t3_cli_missing",
+        `Hark is set to the T3 Code at ${fixed} (\`t3Origin\` in config.json), so it needs a code from that T3 Code.`,
+        409,
+      );
+    target = null;
+    origin = fixed;
+  } else {
+    if (!target?.running || !target.origin) {
+      if (target?.kind === "native" && !existsSync(target.home))
+        throw new GatewayError("t3_not_installed", "T3 Code isn't on this computer yet.", 409);
+      throw new GatewayError("t3_not_running", "Open T3 Code. This step continues by itself.", 409);
+    }
+    if (!versionSupported(target.serverVersion))
+      throw new GatewayError(
+        "t3_too_old",
+        `T3 Code ${target.serverVersion} is too old. Hark needs 0.1.13 or newer. Update T3 Code, then come back.`,
+        409,
+      );
+    origin = target.origin;
   }
-  if (!versionSupported(target.serverVersion))
-    throw new GatewayError(
-      "t3_too_old",
-      `T3 Code ${target.serverVersion} is too old. Hark needs 0.1.13 or newer. Update T3 Code, then come back.`,
-      409,
-    );
 
   // 2. A code from `t3`, unless one was given.
   let local: LocalSignInCode | undefined;
   let pairingCode = code;
   if (!pairingCode) {
-    if (!target.cli)
+    if (!target?.cli)
       throw new GatewayError(
         "t3_cli_missing",
         "Hark couldn't find T3 Code's `t3` command, so it needs a code this once.",
@@ -161,7 +179,7 @@ export async function signIn(
   let grant: T3Grant;
   try {
     grant = await login({
-      origin: target.origin,
+      origin,
       pairingCode,
       access: request.access,
       ...(context.fetchImpl ? { fetchImpl: context.fetchImpl } : {}),
@@ -191,7 +209,7 @@ export async function signIn(
     await revokeToken(previous.origin, previous.accessToken, context.fetchImpl);
 
   // 5. Remember which T3 Code voice controls.
-  const t3Target = target.id === "native" ? null : target.id;
+  const t3Target = !target ? context.config.t3Target : target.id === "native" ? null : target.id;
   if (t3Target !== context.config.t3Target) {
     const raw = readConfigFile(context.home);
     writeFileAtomic(configPath(context.home), `${JSON.stringify({ ...raw, t3Target }, null, 2)}\n`);
@@ -247,8 +265,12 @@ export async function runDoctor(context: HarkContext): Promise<DoctorResult> {
   let origin: string | undefined;
   try {
     const targets = context.targets ?? (await locate(context));
-    const live = selectTarget(targets, config.t3Target);
-    const found = config.t3Origin ?? live?.origin ?? credentials.t3?.origin ?? null;
+    const found = resolveT3Origin({
+      configured: config.t3Origin,
+      grantOrigin: credentials.t3?.origin ?? null,
+      targets,
+      t3Target: config.t3Target,
+    });
     if (!found)
       throw new Error(
         "No running T3 Code server found. Start T3 Code, or pass --origin http://host:port.",
@@ -275,7 +297,7 @@ export async function runDoctor(context: HarkContext): Promise<DoctorResult> {
   }
 
   if (grant && origin && Date.parse(grant.expiresAt) > Date.now()) {
-    const client = new T3Client(config.t3Origin ?? grant.origin, grant.accessToken, fetchImpl);
+    const client = new T3Client(origin, grant.accessToken, fetchImpl);
     try {
       const tools = await client.listTools();
       line("t3_tools", true, `T3 Code tools: ${tools.length}`);
@@ -395,13 +417,15 @@ export function parseListen(listen: string): { host: string; port: number } {
 
 export class ListenFailure extends Error {
   override readonly name = "ListenFailure";
-  readonly code: "in_use" | "denied";
+  readonly code: NonNullable<ListenError>;
   readonly address: string;
-  constructor(code: "in_use" | "denied", address: string) {
+  constructor(code: NonNullable<ListenError>, address: string, detail?: string) {
     super(
       code === "in_use"
         ? `${address} is already in use by another program.`
-        : `Not allowed to listen on ${address}.`,
+        : code === "denied"
+          ? `Not allowed to listen on ${address}.`
+          : `Could not listen on ${address}${detail ? ` (${detail})` : ""}.`,
     );
     this.code = code;
     this.address = address;
@@ -419,7 +443,9 @@ function listenOn(app: Hono<Env>, address: string): Promise<Server> {
           ? new ListenFailure("in_use", address)
           : error.code === "EACCES" || error.code === "EPERM"
             ? new ListenFailure("denied", address)
-            : error,
+            : // An address this computer does not have right now (a network that is down), a
+              // name that does not resolve: the gateway still runs, without that listener.
+              new ListenFailure("unavailable", address, error.code ?? error.message),
       );
     };
     const onListening = () => {
@@ -545,12 +571,19 @@ async function startLocked(
   });
   let server: Server | undefined;
   let status: ListenStatus = { address: config.listen, ok: false, error: null };
+  // One at a time: two overlapping changes would each close the other's listener or leak one.
+  let relistening: Promise<unknown> = Promise.resolve();
   const relisten = async (address: string): Promise<ListenStatus> => {
     parseListen(address);
-    const previous = server;
-    server = undefined;
-    await closeServer(previous);
-    return listen(address);
+    const next = relistening.then(async () => {
+      const previous = server;
+      server = undefined;
+      status = { address, ok: false, error: null };
+      await closeServer(previous);
+      return listen(address);
+    });
+    relistening = next.catch(() => {});
+    return next;
   };
   const app = createApp(gateway, {
     ...(options.webRoot ? { webRoot: options.webRoot } : {}),

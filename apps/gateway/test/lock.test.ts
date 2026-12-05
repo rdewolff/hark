@@ -1,5 +1,12 @@
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -37,6 +44,22 @@ describe("gateway.lock", () => {
     expect(readLock(home)).toMatchObject({ pid: process.pid, host: "cli" });
     lock.release();
     expect(existsSync(lockPath(home))).toBe(false);
+  });
+
+  it("appears whole, and leaves nothing else behind", async () => {
+    const home = tempHome();
+    const lock = await acquireGatewayLock(home, base);
+    expect(readdirSync(home)).toEqual(["gateway.lock"]);
+    lock.release();
+    expect(readdirSync(home)).toEqual([]);
+  });
+
+  it("takes over a lock that cannot be read", async () => {
+    const home = tempHome();
+    writeFileSync(lockPath(home), "");
+    const lock = await acquireGatewayLock(home, base);
+    expect(readLock(home)).toMatchObject({ pid: process.pid });
+    lock.release();
   });
 
   it("blocks while another live process holds a fresh lock", async () => {

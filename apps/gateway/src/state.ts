@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import {
   chmodSync,
   existsSync,
+  linkSync,
   mkdirSync,
   readFileSync,
   renameSync,
@@ -321,7 +322,8 @@ export class CredentialStore {
       this.writeFile({ ...this.readFile(), ...secrets });
       return;
     }
-    const vault: Vault = this.readVault() ?? VaultSchema.parse({});
+    // A copy: a write that fails must leave the cached vault as the file still is.
+    const vault: Vault = structuredClone(this.readVault() ?? VaultSchema.parse({}));
     const seal = (plain: string) => {
       try {
         return sealer.seal(plain);
@@ -483,19 +485,16 @@ export async function acquireGatewayLock(
   const full: LockInfo = { ...info, pid: process.pid, startedAt: new Date().toISOString() };
   const data = `${JSON.stringify(full, null, 2)}\n`;
   for (let attempt = 0; attempt < 3; attempt += 1) {
-    try {
-      writeFileSync(path, data, { flag: "wx", mode: 0o600 });
-      return holdLock(path, full);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    }
+    if (createLockFile(path, data)) return holdLock(path, full);
     let existing: LockInfo | null = null;
+    let text: string | null = null;
     let mtimeMs = 0;
     try {
-      existing = JSON.parse(readFileSync(path, "utf8")) as LockInfo;
+      text = readFileSync(path, "utf8");
       mtimeMs = statSync(path).mtimeMs;
+      existing = JSON.parse(text) as LockInfo;
     } catch {
-      existing = null; // unreadable or half-written: stale
+      existing = null; // unreadable: stale (a lock always appears whole, see createLockFile)
     }
     if (existing && existing.pid !== process.pid && pidAlive(existing.pid)) {
       let fresh = Date.now() - mtimeMs < LOCK_FRESH_MS;
@@ -517,9 +516,42 @@ export async function acquireGatewayLock(
           },
         });
     }
-    rmSync(path, { force: true });
+    // Remove the stale lock only if it is still the one judged stale: another starter may have
+    // replaced it with its own in the meantime.
+    let unchanged: boolean;
+    try {
+      unchanged = readFileSync(path, "utf8") === text;
+    } catch {
+      unchanged = text === null;
+    }
+    if (unchanged) rmSync(path, { force: true });
   }
   throw new Error(`Could not take ${path}.`);
+}
+
+/**
+ * Creates the lock file whole, or not at all: written beside it, then linked into place. A second
+ * starter never reads it empty and mistakes it for a stale one. `false` when a lock exists.
+ */
+function createLockFile(path: string, data: string): boolean {
+  const draft = `${path}.${process.pid}.${randomBytes(6).toString("hex")}`;
+  writeFileSync(draft, data, { mode: 0o600 });
+  try {
+    linkSync(draft, path);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
+    // A file system without hard links: create it in place.
+    try {
+      writeFileSync(path, data, { flag: "wx", mode: 0o600 });
+      return true;
+    } catch (inner) {
+      if ((inner as NodeJS.ErrnoException).code === "EEXIST") return false;
+      throw inner;
+    }
+  } finally {
+    rmSync(draft, { force: true });
+  }
 }
 
 function holdLock(path: string, info: LockInfo): GatewayLock {
