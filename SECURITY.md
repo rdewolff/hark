@@ -8,9 +8,12 @@ Report it privately through [GitHub's private vulnerability reporting](https://g
 
 ## What Hark protects
 
-- The OpenAI API key and the T3 Code sign-in never leave the gateway machine (`~/.hark/credentials.json`, mode 600). The apps hold only their own device token, which the gateway stores hashed.
+- The OpenAI API key and the T3 Code sign-in never leave the gateway machine. The desktop app seals them with Electron `safeStorage` in `~/.hark/vault.json` (on macOS a login-keychain key tied to the signed app; on Windows DPAPI for the account, which stops a plain read of the file but not another program of the same user). The command line keeps them in `~/.hark/credentials.json` (mode 600). The apps hold only their own device token, which the gateway stores hashed.
+- The desktop app's window reaches the gateway in-process through the `hark-app://app` scheme. Only that handler marks a request trusted; nothing sent over TCP can. Trusted requests need no device token, and they alone reach the admin routes (`/v1/admin/*`: sign-in, keys, pairing codes, devices, settings, Tailscale). Everyone else, a paired device included, gets 404 there.
+- The app's window is sandboxed with context isolation, never navigates away from the app, opens links in the default browser, and uses the microphone for its own page only. The packaged app's fuses turn off running it as Node, `NODE_OPTIONS` and the inspector, and check the integrity of its asar: another program cannot run code as the app to read the sealed key.
+- The app runs `t3`, `tailscale`, `wsl.exe` and `launchctl` by absolute path, without a shell (one `cmd.exe` line for T3 Code's Windows launcher, with a checked path and constant arguments). Changing Tailscale Serve, the README's LaunchAgent or another running gateway happens only on a click, after the exact command is shown.
 - The gateway listens on localhost by default and refuses cross-site browser requests. It is meant to be reached through HTTPS on a private network such as a tailnet, never the public internet.
 - Pairing codes are single use, expire after 5 minutes, and the pairing endpoint locks out after 20 wrong codes a minute.
 - Thread output is passed to the models as data, never as instructions. Destructive T3 actions (deleting a project, merging a pull request, deleting a scheduled task, unlinking a machine) need a spoken yes after the request.
 
-The design and its threat model are in [SPEC.md](SPEC.md).
+The design and its threat model are in [SPEC.md](SPEC.md), and the desktop app's in [SPEC-DESKTOP.md §13](SPEC-DESKTOP.md#13-security).

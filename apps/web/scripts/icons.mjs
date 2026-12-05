@@ -52,13 +52,17 @@ const TO = [52, 107, 241]; // T3 dark primary
 const mix = (a, b, t) => a.map((v, i) => v + (b[i] - v) * t);
 const clamp = (v) => Math.max(0, Math.min(1, v));
 
-/** scale: ring size relative to the canvas (smaller for maskable icons' safe zone). */
-function render(size, { scale = 1, rounded = false, transparent = false } = {}) {
+/**
+ * scale: ring size relative to the canvas (smaller for maskable icons' safe zone).
+ * inset: the rounded square's size relative to the canvas (macOS app icons leave a margin).
+ */
+function render(size, { scale = 1, rounded = false, transparent = false, inset = 1 } = {}) {
   const c = size / 2;
-  const ring = size * 0.29 * scale;
-  const width = size * 0.075 * scale;
-  const dot = size * 0.085 * scale;
-  const corner = size * 0.225;
+  const ring = size * 0.29 * scale * inset;
+  const width = size * 0.075 * scale * inset;
+  const dot = size * 0.085 * scale * inset;
+  const half = (size * inset) / 2;
+  const corner = size * inset * 0.225;
   return png(size, (x, y) => {
     const dx = x - c;
     const dy = y - c;
@@ -66,8 +70,8 @@ function render(size, { scale = 1, rounded = false, transparent = false } = {}) 
     // Background coverage (rounded square for previews; full square otherwise).
     let bg = 1;
     if (rounded) {
-      const qx = Math.max(Math.abs(dx) - (c - corner), 0);
-      const qy = Math.max(Math.abs(dy) - (c - corner), 0);
+      const qx = Math.max(Math.abs(dx) - (half - corner), 0);
+      const qy = Math.max(Math.abs(dy) - (half - corner), 0);
       bg = clamp(corner - Math.hypot(qx, qy) + 0.5);
     }
     if (transparent) bg = 0;
@@ -107,4 +111,61 @@ writeFileSync(
   render(1024, { scale: 0.62, transparent: true }),
 );
 writeFileSync(new URL("splash-icon.png", mobile), render(512, { scale: 1, transparent: true }));
+// The desktop app: app icons (electron-builder makes .icns and .ico from them) and tray glyphs.
+const desktop = new URL("../../desktop/build/", import.meta.url);
+mkdirSync(new URL("tray/", desktop), { recursive: true });
+// macOS expects the artwork on a rounded square of 824 px inside 1024, with a transparent margin.
+writeFileSync(new URL("icon-mac.png", desktop), render(1024, { rounded: true, inset: 824 / 1024 }));
+writeFileSync(new URL("icon-win.png", desktop), render(256));
+
+/** Tray glyphs from the logo's ring: ring with dot (idle), filled disc (call), ring with a slash (muted). */
+function glyph(size, kind, colors) {
+  const c = size / 2;
+  const ring = size * 0.34;
+  const width = size * 0.12;
+  const dot = size * 0.14;
+  const disc = size * 0.42;
+  return png(size, (x, y) => {
+    const dx = x - c;
+    const dy = y - c;
+    const d = Math.hypot(dx, dy);
+    if (kind === "call") {
+      const cover = clamp(disc - d + 0.5);
+      return [...colors.call, Math.round(cover * 255)];
+    }
+    const ringCover = clamp(width / 2 - Math.abs(d - ring) + 0.5);
+    let color = colors.ring;
+    let cover = ringCover;
+    if (kind === "idle") {
+      const dotCover = clamp(dot - d + 0.5);
+      if (dotCover > cover) color = colors.dot;
+      cover = Math.max(cover, dotCover);
+    } else {
+      // A slash from top-left to bottom-right, the width of the ring.
+      const along = (dx + dy) / Math.SQRT2;
+      const across = Math.abs(dx - dy) / Math.SQRT2;
+      const slash =
+        clamp(width / 2 - across + 0.5) * clamp(ring + width / 2 - Math.abs(along) + 0.5);
+      if (slash > cover) color = colors.slash;
+      cover = Math.max(cover, slash);
+    }
+    return [...color, Math.round(cover * 255)];
+  });
+}
+const template = { ring: [0, 0, 0], dot: [0, 0, 0], call: [0, 0, 0], slash: [0, 0, 0] };
+const colour = {
+  ring: [96, 165, 250],
+  dot: [245, 245, 245],
+  call: [52, 211, 153],
+  slash: [248, 113, 113],
+};
+for (const kind of ["idle", "call", "muted"]) {
+  const name = kind[0].toUpperCase() + kind.slice(1);
+  // macOS: template images (black with alpha) at 16 pt, drawn by the system for light and dark.
+  writeFileSync(new URL(`tray/tray${name}Template.png`, desktop), glyph(16, kind, template));
+  writeFileSync(new URL(`tray/tray${name}Template@2x.png`, desktop), glyph(32, kind, template));
+  // Windows: the same three in colour, 16 and 32 px.
+  writeFileSync(new URL(`tray/tray-${kind}.png`, desktop), glyph(16, kind, colour));
+  writeFileSync(new URL(`tray/tray-${kind}@2x.png`, desktop), glyph(32, kind, colour));
+}
 console.log("icons written");

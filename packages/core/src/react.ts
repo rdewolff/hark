@@ -1,6 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import { describeError, type HarkApi, HarkError } from "./api.ts";
+import {
+  type Audience,
+  describeError,
+  describeNotice,
+  type HarkApi,
+  HarkError,
+  SETUP_NOTICES,
+} from "./api.ts";
 import { type Call, type CallPhase, type Rtc, startCall } from "./call.ts";
 import type { GatewaySnapshot, HubEvent, InboxItem, ThreadCard } from "./wire.ts";
 
@@ -14,8 +21,20 @@ export interface Notice {
 
 export type Connection = "connecting" | "connected" | "reconnecting";
 
+export interface GatewayOptions {
+  onUnauthorized: () => void;
+  /** True in the desktop app's own window: it shows setup instead of the setup notices. */
+  app?: boolean;
+}
+
+/** Who reads this client's messages (see `Audience`). */
+export function audienceFor(app: boolean, snapshot: GatewaySnapshot | null): Audience {
+  if (app) return "app";
+  return snapshot?.host === "app" ? "app-remote" : "cli";
+}
+
 /** The state snapshot, live events and notices for a paired device. */
-export function useGateway(api: HarkApi, options: { onUnauthorized: () => void }) {
+export function useGateway(api: HarkApi, options: GatewayOptions) {
   const [snapshot, setSnapshot] = useState<GatewaySnapshot | null>(null);
   const [threads, setThreads] = useState<ThreadCard[]>([]);
   const [inbox, setInbox] = useState<InboxItem[]>([]);
@@ -26,6 +45,10 @@ export function useGateway(api: HarkApi, options: { onUnauthorized: () => void }
   const noticeId = useRef(0);
   const onUnauthorized = useRef(options.onUnauthorized);
   onUnauthorized.current = options.onUnauthorized;
+  const app = options.app ?? false;
+  const audience = audienceFor(app, snapshot);
+  const audienceRef = useRef(audience);
+  audienceRef.current = audience;
 
   const notify = useCallback((level: Notice["level"], text: string) => {
     setNotices((current) =>
@@ -45,18 +68,17 @@ export function useGateway(api: HarkApi, options: { onUnauthorized: () => void }
       setSnapshot(state);
       setThreads(state.threads);
       setInbox(state.inbox);
-      if (!state.environment.signedIn)
-        notify("error", "The gateway isn't signed in to T3 Code. Run `hark login` on the host.");
-      if (!state.voiceConfigured)
-        notify(
-          "warning",
-          "The gateway has no OpenAI API key, so calls can't start. Run `hark login` on the host, or set OPENAI_API_KEY.",
-        );
+      const reader = audienceFor(app, state);
+      // The app's window shows setup instead of these.
+      if (reader !== "app") {
+        if (!state.environment.signedIn) notify("error", SETUP_NOTICES.notSignedIn[reader]);
+        if (!state.voiceConfigured) notify("warning", SETUP_NOTICES.noKey[reader]);
+      }
     } catch (error) {
       if (error instanceof HarkError && error.code === "unauthorized") onUnauthorized.current();
-      else notify("error", describeError(error));
+      else notify("error", describeError(error, audienceRef.current));
     }
-  }, [api, notify]);
+  }, [api, notify, app]);
 
   useEffect(() => {
     void refresh();
@@ -64,7 +86,8 @@ export function useGateway(api: HarkApi, options: { onUnauthorized: () => void }
       (event) => {
         if (event.type === "threads") setThreads(event.threads);
         else if (event.type === "inbox") setInbox(event.inbox);
-        else if (event.type === "notice") notify(event.level, event.text);
+        else if (event.type === "notice")
+          notify(event.level, describeNotice(event.code, audienceRef.current, event.text));
         else if (event.type === "tool")
           setToolActivity(event.state === "running" ? event.name : null);
         for (const listener of listeners.current) listener(event);
@@ -86,6 +109,7 @@ export function useGateway(api: HarkApi, options: { onUnauthorized: () => void }
 
   return {
     api,
+    audience,
     snapshot,
     threads,
     inbox,
@@ -135,6 +159,20 @@ export const CLOSE_MESSAGES: Record<string, string> = {
   expired: "The call reached OpenAI's session limit.",
 };
 
+/** Why a call ended, worded for the reader; `undefined` for reasons not worth a notice. */
+export function closeMessage(reason: string, audience: Audience): string | undefined {
+  if (audience !== "cli") {
+    if (reason === "t3_auth_expired") return describeNotice("t3_auth_expired", audience, "");
+    if (reason === "configuration_rejected")
+      return audience === "app"
+        ? "OpenAI rejected the call setup. See the log (Settings → About)."
+        : "OpenAI rejected the call setup. See the log in Hark on the computer.";
+  }
+  return CLOSE_MESSAGES[reason];
+}
+
+export const MICROPHONE_LOST = "The microphone was disconnected. Plug it back in, or hang up.";
+
 export interface CallHooks {
   /** Runs before the microphone opens (mobile: audio routing, background service). */
   beforeStart?: () => Promise<void> | void;
@@ -151,9 +189,22 @@ export function useCall(gateway: GatewayState, rtc: Rtc, hooks: CallHooks = {}) 
   const callRef = useRef<Call | null>(null);
   const hooksRef = useRef(hooks);
   hooksRef.current = hooks;
-  const { onEvent, notify, api } = gateway;
+  const { onEvent, notify, api, audience } = gateway;
+  const audienceRef = useRef(audience);
+  audienceRef.current = audience;
 
   useEffect(() => onEvent((event) => callRef.current?.handleGatewayEvent(event)), [onEvent]);
+
+  // The screen that owns the call went away (setup took its place, the device was unpaired): the
+  // call ends with it, rather than run on with an open microphone and no control on screen.
+  const gone = useRef(false);
+  useEffect(() => {
+    gone.current = false;
+    return () => {
+      gone.current = true;
+      void callRef.current?.hangUp();
+    };
+  }, []);
 
   const start = useCallback(async () => {
     if (callRef.current) return;
@@ -174,20 +225,26 @@ export function useCall(gateway: GatewayState, rtc: Rtc, hooks: CallHooks = {}) 
           setCaptions((current) => nextCaptions(current, event));
           return;
         }
+        if (event.type === "notice") {
+          notify("warning", MICROPHONE_LOST);
+          return;
+        }
         setPhase(event.phase);
         if (event.phase !== "closed") return;
         callRef.current = null;
         setEnding(false);
         end();
-        const message = event.reason ? CLOSE_MESSAGES[event.reason] : undefined;
+        const message = event.reason ? closeMessage(event.reason, audienceRef.current) : undefined;
         if (message) notify("info", message);
         setTimeout(() => setPhase((current) => (current === "closed" ? "idle" : current)), 1_200);
       });
+      // Unmounted while the call was connecting.
+      if (gone.current) void callRef.current?.hangUp();
     } catch (error) {
       callRef.current = null;
       setPhase("idle");
       end();
-      notify("error", describeError(error));
+      notify("error", describeError(error, audienceRef.current));
     }
   }, [api, rtc, notify]);
 
@@ -216,7 +273,7 @@ export function useCall(gateway: GatewayState, rtc: Rtc, hooks: CallHooks = {}) 
           [...current, { role: "user" as const, text: trimmed, closed: true }].slice(-2),
         );
       } catch (error) {
-        notify("error", describeError(error));
+        notify("error", describeError(error, audienceRef.current));
       }
     },
     [notify],

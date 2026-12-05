@@ -2,23 +2,15 @@ import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { serve } from "@hono/node-server";
 import QRCode from "qrcode";
 
 import { createPairingCode, formatCode, revokeDevice } from "./devices.ts";
-import { Gateway } from "./gateway.ts";
 import { log } from "./log.ts";
-import { createApp } from "./server.ts";
-import {
-  type Config,
-  CredentialStore,
-  discoverT3Origin,
-  harkHome,
-  loadConfig,
-  VERSION,
-} from "./state.ts";
-import { createLocalSignInCode, type LocalSignInCode, localT3Cli } from "./local-t3.ts";
-import { ACCESS_LEVELS, type AccessLevel, discover, login, T3Client, type T3Grant } from "./t3.ts";
+import { cliContext, parseListen, runDoctor, startGateway } from "./service.ts";
+import { CredentialStore, GatewayBlockedError, harkHome, loadConfig, VERSION } from "./state.ts";
+import { createLocalSignInCode, type LocalSignInCode } from "./local-t3.ts";
+import { ACCESS_LEVELS, type AccessLevel, login, revokeToken, type T3Grant } from "./t3.ts";
+import { defaultRun, locateT3, sameOrigin, selectTarget } from "./t3-locate.ts";
 
 const HELP = `hark ${VERSION} — real-time voice control for T3 Code
 
@@ -32,6 +24,8 @@ Commands
               --code <code>       T3 Code on another computer: a code from \`t3 auth pairing create\` there
               --browser           Approve on T3 Code's page in the browser instead
               --no-browser        With --browser: print the approval URL instead of opening it
+              --force             Store a sign-in for the command line even when the Hark app
+                                  keeps its own
   serve     Run the gateway
               --listen <host:port>  (default from config, 127.0.0.1:3774)
               --no-history          Keep no conversation turns between calls
@@ -55,11 +49,14 @@ function webRoot(): string | undefined {
 }
 
 function openBrowser(url: string): void {
+  // The address comes from T3 Code's discovery document: only a web address is opened, and on
+  // Windows never through cmd.exe, which would read `&` in it as the start of another command.
+  if (!/^https?:\/\//i.test(url)) return;
   const [command, args] =
     process.platform === "darwin"
       ? ["open", [url]]
       : process.platform === "win32"
-        ? ["cmd", ["/c", "start", "", url]]
+        ? ["rundll32", ["url.dll,FileProtocolHandler", url]]
         : ["xdg-open", [url]];
   try {
     spawn(command, args as string[], { stdio: "ignore", detached: true })
@@ -110,16 +107,6 @@ function prompt(question: string, hidden: boolean): Promise<string> {
   });
 }
 
-function t3OriginFor(config: Config, flag?: string): string {
-  const origin = flag ?? config.t3Origin ?? discoverT3Origin();
-  if (!origin) {
-    throw new Error(
-      "No running T3 Code server found. Start T3 Code, or pass --origin http://host:port.",
-    );
-  }
-  return origin.replace(/\/$/, "");
-}
-
 const ACCESS_NAMES: Record<string, string> = {
   "read-only": "read-only access",
   "approval-required": "approval-required access",
@@ -149,11 +136,35 @@ async function commandLogin(args: string[]): Promise<void> {
       access: { type: "string" },
       browser: { type: "boolean" },
       "no-browser": { type: "boolean" },
+      force: { type: "boolean" },
     },
   });
   const config = loadConfig();
   const store = new CredentialStore();
-  const origin = t3OriginFor(config, values.origin);
+  const vault = store.readVault();
+  if (vault?.t3 && !values.force) {
+    console.error(
+      `The Hark app keeps the T3 Code sign-in for ${harkHome()} and renews it by itself. Reconnect from Hark's Settings.`,
+    );
+    console.error(
+      "To store a separate, unencrypted sign-in for the command line anyway, run `hark login --force`.",
+    );
+    process.exitCode = 1;
+    return;
+  }
+  const targets = await locateT3({
+    env: process.env,
+    platform: process.platform,
+    config,
+    run: defaultRun,
+  });
+  const selected = selectTarget(targets, config.t3Target);
+  const found = values.origin ?? config.t3Origin ?? (selected?.running ? selected.origin : null);
+  if (!found)
+    throw new Error(
+      "No running T3 Code server found. Start T3 Code, or pass --origin http://host:port.",
+    );
+  const origin = found.replace(/\/$/, "");
   let access = values.access as AccessLevel | undefined;
   if (access && !ACCESS_LEVELS.includes(access))
     throw new Error(`--access must be one of ${ACCESS_LEVELS.join(", ")}`);
@@ -161,14 +172,20 @@ async function commandLogin(args: string[]): Promise<void> {
   console.log(`Connecting Hark to T3 Code at ${origin}.`);
   let code = values.code;
   let local: LocalSignInCode | undefined;
-  const cli = code || values.browser ? null : localT3Cli(origin);
-  if (cli) {
+  const cli =
+    code || values.browser || !selected?.running || !sameOrigin(selected.origin, origin)
+      ? null
+      : selected.cli;
+  if (cli && selected) {
     try {
-      local = await createLocalSignInCode(cli);
+      local = await createLocalSignInCode(cli, defaultRun, {
+        env: process.env,
+        home: selected.home,
+      });
       code = local.code;
       console.log("T3 Code runs on this computer, so no browser or code is needed.");
     } catch (error) {
-      console.log(`Could not get a sign-in code from ${cli}: ${(error as Error).message}`);
+      console.log(`Could not get a sign-in code from ${cli.file}: ${(error as Error).message}`);
       console.log("Approving in the browser instead.");
     }
   }
@@ -199,13 +216,16 @@ async function commandLogin(args: string[]): Promise<void> {
     await local?.revoke();
     throw error;
   }
+  const previous = store.read().t3;
   store.update((current) => ({ ...current, t3: grant }));
+  if (previous && previous.accessToken !== grant.accessToken)
+    await revokeToken(previous.origin, previous.accessToken);
   const days = Math.round((Date.parse(grant.expiresAt) - Date.now()) / 86_400_000);
   console.log(
     `Connected${grant.access ? ` with ${ACCESS_NAMES[grant.access] ?? grant.access}` : ""}. The sign-in lasts ${days} days; run \`hark login\` again before it ends.`,
   );
 
-  if (!process.env.OPENAI_API_KEY && !store.read().openaiApiKey) {
+  if (!process.env.OPENAI_API_KEY && !store.read().openaiApiKey && !vault?.openaiApiKey) {
     if (process.stdin.isTTY) {
       const key = await prompt("OpenAI API key (sk-…, stored in credentials.json): ", true);
       if (key) {
@@ -235,19 +255,25 @@ async function commandLogin(args: string[]): Promise<void> {
   }
 }
 
+function blockedMessage(error: GatewayBlockedError, listen: string): string {
+  const blocked = error.blocked;
+  if (blocked.reason === "invalid_file") return `${blocked.file} is invalid:\n${blocked.message}`;
+  const { pid, host, version } = blocked.other;
+  if (host === "app" && pid)
+    return `The Hark app is already running the gateway for ${harkHome()} (pid ${pid}). Quit Hark first.`;
+  if (pid)
+    return `\`hark serve\` is already running for ${harkHome()} (pid ${pid}). Stop it first.`;
+  return `A Hark gateway${version ? ` (version ${version})` : ""} is already answering on ${listen}. Stop it first.`;
+}
+
 async function commandServe(args: string[]): Promise<void> {
   const { values } = parseArgs({
     args,
     options: { listen: { type: "string" }, "no-history": { type: "boolean" } },
   });
   const loaded = loadConfig();
-  const config: Config = { ...loaded, history: values["no-history"] ? false : loaded.history };
-  const listen = values.listen ?? config.listen;
-  const [host, portText] = listen.includes(":")
-    ? [listen.slice(0, listen.lastIndexOf(":")), listen.slice(listen.lastIndexOf(":") + 1)]
-    : ["127.0.0.1", listen];
-  const port = Number(portText);
-  if (!Number.isInteger(port) || port <= 0) throw new Error(`Invalid listen address: ${listen}`);
+  const listen = values.listen ?? loaded.listen;
+  const { host } = parseListen(listen);
 
   const loopback = ["127.0.0.1", "localhost", "::1"].includes(host);
   if (!loopback) {
@@ -256,30 +282,37 @@ async function commandServe(args: string[]): Promise<void> {
     );
   }
 
-  const gateway = new Gateway({ config });
-  const credentials = gateway.credentials.read();
+  const credentials = new CredentialStore().read();
   if (!credentials.t3) log.warn("Not signed in to T3 Code yet. Run `hark login`.");
   if (!process.env.OPENAI_API_KEY && !credentials.openaiApiKey)
     log.warn("No OpenAI API key. Set OPENAI_API_KEY or run `hark login`.");
   const root = webRoot();
   if (!root) log.warn("The web app is not built; only the API is served.");
 
-  const app = createApp(gateway, root ? { webRoot: root } : {});
-  const server = serve({ fetch: app.fetch, hostname: host, port }, (info) => {
-    const url = `http://${host.includes(":") ? `[${host}]` : host}:${info.port}`;
-    log.info(`Hark ${VERSION} listening on ${url}`);
-    if (config.publicUrl) log.info(`Public address: ${config.publicUrl}`);
-    log.info("Pair a device with `hark pair`.");
-  });
-  gateway.start();
+  let running;
+  try {
+    running = await startGateway({
+      host: "cli",
+      requireListen: true,
+      ...(root ? { webRoot: root } : {}),
+      override: { listen, ...(values["no-history"] ? { history: false } : {}) },
+    });
+  } catch (error) {
+    if (error instanceof GatewayBlockedError) throw new Error(blockedMessage(error, listen));
+    throw error;
+  }
+  const { port } = parseListen(running.listen().address);
+  const url = `http://${host.includes(":") ? `[${host}]` : host}:${port}`;
+  log.info(`Hark ${VERSION} listening on ${url}`);
+  if (loaded.publicUrl) log.info(`Public address: ${loaded.publicUrl}`);
+  log.info("Pair a device with `hark pair`.");
 
   let stopping = false;
   const stop = async () => {
     if (stopping) process.exit(1);
     stopping = true;
     log.info("Stopping…");
-    server.close();
-    await gateway.stop();
+    await running.stop();
     process.exit(0);
   };
   process.on("SIGINT", () => void stop());
@@ -327,104 +360,12 @@ function commandRevoke(args: string[]): void {
 }
 
 async function commandDoctor(): Promise<boolean> {
-  let ok = true;
-  const line = (pass: boolean | "warn", text: string) => {
-    if (pass === false) ok = false;
-    console.log(`${pass === true ? "✓" : pass === "warn" ? "!" : "✗"} ${text}`);
-  };
-  const config = loadConfig();
-  const store = new CredentialStore();
-  const credentials = store.read();
-
-  const key = process.env.OPENAI_API_KEY ?? credentials.openaiApiKey;
-  if (!key) line(false, "OpenAI API key: missing (set OPENAI_API_KEY or run `hark login`)");
-  else {
-    try {
-      const response = await fetch(
-        `${config.live.baseUrl}/models/${encodeURIComponent(config.live.model)}`,
-        {
-          headers: { authorization: `Bearer ${key}` },
-          signal: AbortSignal.timeout(10_000),
-        },
-      );
-      if (response.ok) line(true, `OpenAI API key works and can use ${config.live.model}`);
-      else if (response.status === 401) line(false, "OpenAI API key: rejected (401)");
-      else
-        line(
-          false,
-          `OpenAI API key: ${config.live.model} is not available to this key (${response.status})`,
-        );
-    } catch (error) {
-      line(false, `OpenAI: not reachable (${(error as Error).message})`);
-    }
-  }
-
-  let origin: string | undefined;
-  try {
-    origin = t3OriginFor(config, credentials.t3?.origin ?? undefined);
-    await discover(origin);
-    line(true, `T3 Code reachable at ${origin}`);
-  } catch (error) {
-    line(false, `T3 Code: ${(error as Error).message}`);
-  }
-
-  const grant = credentials.t3;
-  if (!grant) line(false, "T3 Code sign-in: missing (run `hark login`)");
-  else {
-    const days = (Date.parse(grant.expiresAt) - Date.now()) / 86_400_000;
-    if (days <= 0) line(false, "T3 Code sign-in: expired (run `hark login`)");
-    else
-      line(
-        days < 7 ? "warn" : true,
-        `T3 Code sign-in: ${Math.floor(days)} days left${grant.access ? `, access ${grant.access}` : ""}`,
-      );
-  }
-
-  if (grant && origin && Date.parse(grant.expiresAt) > Date.now()) {
-    const client = new T3Client(config.t3Origin ?? grant.origin, grant.accessToken);
-    try {
-      const tools = await client.listTools();
-      line(true, `T3 Code tools: ${tools.length}`);
-    } catch (error) {
-      line(false, `T3 Code tools/list: ${(error as Error).message}`);
-    }
-    const abort = new AbortController();
-    const timer = setTimeout(() => abort.abort(), 8_000);
-    try {
-      let active = false;
-      await client
-        .streamEvents("thread.run_settled", {
-          cursor: null,
-          signal: abort.signal,
-          onActive: () => {
-            active = true;
-            abort.abort();
-          },
-          onEvent: () => {},
-        })
-        .catch((error: Error) => {
-          if (!active) throw error;
-        });
-      line(active, active ? "T3 Code event stream opens" : "T3 Code event stream: no answer");
-    } catch (error) {
-      line(false, `T3 Code event stream: ${(error as Error).message}`);
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
-  line(webRoot() ? true : "warn", webRoot() ? "Web app built" : "Web app not built (pnpm build)");
-  if (config.publicUrl)
-    line(
-      config.publicUrl.startsWith("https://") ? true : "warn",
-      `Public address ${config.publicUrl}${config.publicUrl.startsWith("https://") ? "" : " is not HTTPS; phones need HTTPS for the microphone"}`,
+  const result = await runDoctor({ ...cliContext(), webBuilt: webRoot() !== undefined });
+  for (const check of result.checks)
+    console.log(
+      `${check.level === "pass" ? "✓" : check.level === "warn" ? "!" : "✗"} ${check.text}`,
     );
-  else line("warn", "No publicUrl: only this machine can use Hark");
-  line(
-    true,
-    `${credentials.devices.length} paired device${credentials.devices.length === 1 ? "" : "s"}`,
-  );
-  return ok;
+  return result.ok;
 }
 
 async function main(): Promise<void> {

@@ -176,10 +176,12 @@ describe("routes", () => {
     expect((await app.request("/v1/unknown", { headers: auth() })).status).toBe(404);
   });
 
-  it("warns about a sign-in that expires soon", () => {
+  it("warns about a sign-in that expires soon and could not be renewed", async () => {
     const notices: string[] = [];
     gateway.hub.subscribe((event) => event.type === "notice" && notices.push(event.text));
     gateway.start();
+    // No T3 Code with a `t3` command here, so renewal fails and the warning is today's.
+    await waitFor(() => notices.length > 0);
     expect(notices[0]).toMatch(/expires in 3 days/);
   });
 });

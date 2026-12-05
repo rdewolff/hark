@@ -1,6 +1,6 @@
 {
   "name": "@hark/core",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "main": "./src/index.ts",
@@ -8,7 +8,9 @@
   "exports": {
     ".": "./src/index.ts",
     "./wire": "./src/wire.ts",
-    "./react": "./src/react.ts"
+    "./react": "./src/react.ts",
+    "./messages": "./src/messages.ts",
+    "./desktop": "./src/desktop.ts"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",

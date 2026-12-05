@@ -2,6 +2,8 @@ packages:
   - apps/*
   - packages/*
   - evals
+allowBuilds:
+  electron-winstaller: false
 minimumReleaseAgeExclude:
   - rolldown-plugin-dts@0.30.3
   - tsdown@0.23.8

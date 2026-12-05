@@ -6,12 +6,15 @@ import { bodyLimit } from "hono/body-limit";
 import { streamSSE } from "hono/streaming";
 
 import { authenticate, RateLimit, redeemPairingCode } from "./devices.ts";
-import { type Gateway, GatewayError } from "./gateway.ts";
+import { type AdminDeps, adminRoutes } from "./admin.ts";
+import { type Gateway, GatewayError, LOCAL_DEVICE } from "./gateway.ts";
 import type { HubEvent } from "./hub.ts";
 import { log } from "./log.ts";
-import type { Device } from "./state.ts";
+import { type Device, VERSION } from "./state.ts";
 
 export interface AppOptions {
+  /** The admin routes' collaborators; without them `/v1/admin/*` answers 404 to everyone. */
+  admin?: AdminDeps;
   /** Directory of the built web app; omitted in tests. */
   webRoot?: string;
   /** Ends each event stream after this long so clients reconnect with a fresh buffer. */
@@ -19,7 +22,14 @@ export interface AppOptions {
   heartbeatMs?: number;
 }
 
-type Env = { Variables: { device: Device } };
+/**
+ * `trusted` is set in exactly one place: the desktop app's scheme handler, which passes it as the
+ * second argument of `app.fetch`. Over TCP the Node server passes `{ incoming, outgoing }` there,
+ * so nothing a client sends can set it.
+ */
+export type Env = { Variables: { device: Device }; Bindings: { trusted?: true } };
+
+export const isTrusted = (c: Context<Env>): boolean => c.env?.trusted === true;
 
 const SECURITY_HEADERS: Record<string, string> = {
   "x-content-type-options": "nosniff",
@@ -46,7 +56,8 @@ function errorBody(code: string, message: string) {
 }
 
 /** Requests from a browser must come from the page the gateway serves. */
-function sameOrigin(c: Context): boolean {
+function sameOrigin(c: Context<Env>): boolean {
+  if (isTrusted(c)) return true;
   const origin = c.req.header("origin");
   if (!origin) return true;
   try {
@@ -89,7 +100,9 @@ export function createApp(gateway: Gateway, options: AppOptions = {}): Hono<Env>
     }),
   );
 
-  app.get("/v1/health", (c) => c.json({ ok: true, version: gateway.snapshot().version }));
+  app.get("/v1/health", (c) =>
+    c.json({ ok: true, version: VERSION, host: gateway.host, instance: gateway.instance }),
+  );
 
   app.post("/v1/pair", async (c) => {
     if (pairFailures.blocked())
@@ -109,8 +122,22 @@ export function createApp(gateway: Gateway, options: AppOptions = {}): Hono<Env>
     return c.json({ token: paired.token, deviceId: paired.device.id });
   });
 
+  // Admin routes exist only for the app's own window: everyone else, a paired device included,
+  // sees no such route.
+  app.use("/v1/admin/*", async (c, next) => {
+    if (!isTrusted(c) || !options.admin)
+      return c.json(errorBody("not_found", "No such route."), 404);
+    c.set("device", LOCAL_DEVICE);
+    return next();
+  });
+  if (options.admin) app.route("/v1/admin", adminRoutes(options.admin));
+
   app.use("/v1/*", async (c, next) => {
     if (c.req.path === "/v1/pair" || c.req.path === "/v1/health") return next();
+    if (isTrusted(c)) {
+      c.set("device", LOCAL_DEVICE);
+      return next();
+    }
     const header = c.req.header("authorization") ?? "";
     const token = header.toLowerCase().startsWith("bearer ") ? header.slice(7).trim() : undefined;
     const device = authenticate(gateway.credentials, token);
@@ -147,6 +174,7 @@ export function createApp(gateway: Gateway, options: AppOptions = {}): Hono<Env>
   app.get("/v1/events", (c) =>
     streamSSE(c, async (stream) => {
       const token = (c.req.header("authorization") ?? "").slice(7).trim();
+      const trusted = isTrusted(c);
       const queue: HubEvent[] = [];
       let wake: (() => void) | undefined;
       const unsubscribe = gateway.hub.subscribe((event) => {
@@ -170,7 +198,7 @@ export function createApp(gateway: Gateway, options: AppOptions = {}): Hono<Env>
       try {
         while (!aborted && Date.now() < endAt) {
           // A device revoked while connected loses its stream at the next event or heartbeat.
-          if (!authenticate(gateway.credentials, token)) break;
+          if (!trusted && !authenticate(gateway.credentials, token)) break;
           while (queue.length) {
             const event = queue.shift()!;
             await stream.writeSSE({ event: event.type, data: JSON.stringify(event) });
@@ -192,7 +220,12 @@ export function createApp(gateway: Gateway, options: AppOptions = {}): Hono<Env>
 
   app.all("/v1/*", (c) => c.json(errorBody("not_found", "No such route."), 404));
 
-  const webRoot = options.webRoot;
+  mountWeb(app, options.webRoot);
+  return app;
+}
+
+/** Serves the built web app with its CSP and SPA fallback; without one, a plain status line. */
+export function mountWeb<E extends Env>(app: Hono<E>, webRoot: string | undefined): void {
   if (webRoot && existsSync(join(webRoot, "index.html"))) {
     const index = readFileSync(join(webRoot, "index.html"), "utf8");
     app.use(
@@ -214,5 +247,22 @@ export function createApp(gateway: Gateway, options: AppOptions = {}): Hono<Env>
       c.text("Hark gateway is running. The web app was not built (pnpm build).", 200),
     );
   }
+}
+
+/**
+ * The web app with no gateway behind it: every API route answers `503 gateway_down`. The desktop
+ * app serves this while its gateway is blocked, so the page can load and say why.
+ */
+export function createStaticApp(webRoot: string | undefined): Hono<Env> {
+  const app = new Hono<Env>();
+  app.use("*", async (c, next) => {
+    await next();
+    for (const [key, value] of Object.entries(SECURITY_HEADERS)) c.header(key, value);
+  });
+  app.all("/v1/*", (c) => {
+    c.header("cache-control", "no-store");
+    return c.json(errorBody("gateway_down", "Hark isn't running its gateway right now."), 503);
+  });
+  mountWeb(app, webRoot);
   return app;
 }

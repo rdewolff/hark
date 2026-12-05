@@ -25,13 +25,28 @@
 Ask what's running, start work in a project, steer or stop a thread, answer a thread's question. Hark hands every request to T3 Code's own tools and tells you, out loud, when threads finish, even ones that finished while you weren't on a call.
 
 > [!NOTE]
-> **Hark 0.1 is early.** It has run against a real T3 Code server and a real GPT-Live call, and every part is tested against fakes of both. The mobile apps build for iOS and Android but aren't in the stores; you build them yourself. [SPEC.md §0](SPEC.md#0-status-v010) lists exactly what has been verified.
+> **Hark is early.** It has run against a real T3 Code server and a real GPT-Live call, and every part is tested against fakes of both. The mobile apps build for iOS and Android but aren't in the stores; you build them yourself. [SPEC.md §0](SPEC.md#0-status-v010) and [SPEC-DESKTOP.md §0](SPEC-DESKTOP.md#0-status-v020) list exactly what has been verified.
 
 Hark is an independent project. It is not affiliated with or endorsed by T3 Tools, and "T3 Code" is their trademark.
 
-## Quick start
+## Desktop app
 
-On the computer that runs T3 Code:
+Download, open, talk. The Hark app for macOS and Windows runs everything itself; there is no terminal step.
+
+1. **Download** Hark for [macOS](https://github.com/rdewolff/hark/releases/latest) (one app for Apple silicon and Intel, macOS 12 or later) or [Windows](https://github.com/rdewolff/hark/releases/latest) (x64, Windows 10 or later) and open it on the computer that runs T3 Code.
+2. **Three steps** in the app: connect to T3 Code (no code to type: Hark asks T3 Code's own `t3` command for one), paste your OpenAI API key, allow the microphone.
+3. **Press Call**, or press <kbd>⌃⌥H</kbd> (macOS) / <kbd>Alt+Shift+H</kbd> (Windows) from anywhere.
+
+Closing the window keeps Hark in the menu bar (system tray on Windows), and a call keeps going. Pair a phone from the app: it shows a QR code, and can turn on [Tailscale](https://tailscale.com) Serve for the phone's HTTPS address with one click.
+
+> [!NOTE]
+> The app is new in 0.2. Signed downloads appear on the releases page once its signing identities are set up ([SPEC-DESKTOP.md §16](SPEC-DESKTOP.md#16-open-questions-for-the-owner)). Until then, build it from a checkout: `pnpm install && pnpm build:desktop && pnpm --filter @hark/desktop run dist` writes an unsigned app to `apps/desktop/release`. T3 Code running inside WSL is supported but untested; there, setup may ask for a pasted sign-in code. [SPEC-DESKTOP.md §0](SPEC-DESKTOP.md#0-status-v020) lists what has been verified.
+
+If you already use `hark serve`, the app offers to take over your setup on first run: your paired phones, phone address and history carry over, and the OpenAI key and T3 Code sign-in move into the system keychain. The app replaces a running `hark serve` (it shows the exact command first); only one can run.
+
+## Command line
+
+For a computer without a desktop (a server, Linux), the same gateway runs as the `hark` command. On the computer that runs T3 Code:
 
 ```sh
 git clone https://github.com/rdewolff/hark && cd hark
@@ -91,7 +106,9 @@ Two codes are easy to mix up. `hark login` connects Hark to T3 Code and needs no
 
 When T3 Code runs on another computer, create a code there with `t3 auth pairing create` and run `hark login --origin <t3 url> --code <code>`. `hark login --browser` approves on T3 Code's page instead, which works only in a browser that is signed in to T3 Code; otherwise the page asks for a sign-in code.
 
-The sign-in lasts 30 days; T3 Code doesn't renew it, so run `hark login` again before then. Hark warns you a week ahead.
+The sign-in lasts 30 days. When T3 Code runs on the same computer, Hark renews it by itself in the last week, at the same access level, through the same `t3` command (set `"t3AutoRenew": false` to stop that and renew by hand with `hark login`). Otherwise it warns you a week ahead.
+
+When the desktop app keeps the sign-in, `hark login` says so and leaves it alone (`--force` stores a separate one for the command line), and `hark serve` refuses to start while the app runs the gateway.
 
 ### 2. Run the gateway
 
@@ -206,6 +223,13 @@ Hark can't approve permission prompts: T3 Code doesn't let outside agents do tha
 | `instructions.live`, `instructions.backend`     | `null`                      | Text added to the built-in prompts, for example a language.                                    |
 | `tools.direct`, `tools.hidden`, `tools.confirm` | built-in lists              | Replace which T3 tools load up front, which are never offered, and which need a spoken yes.    |
 | `history`                                       | `true`                      | Keep the last 40 conversation turns for the next call. `hark serve --no-history` turns it off. |
+| `t3Home`                                        | `T3CODE_HOME` or `~/.t3`    | T3 Code's data folder, for an app that doesn't see your shell's variables.                     |
+| `t3Target`                                      | `null`                      | Which T3 Code voice controls: `null` for this computer's, `"wsl:<distro>"` for one in WSL.     |
+| `t3AutoRenew`                                   | `true`                      | Renew the T3 Code sign-in before it ends, at the same access level.                            |
+
+## Removing the desktop app
+
+Uninstalling leaves your setup, so a reinstall keeps it. To remove everything, also delete `~/.hark` (`%USERPROFILE%\.hark` on Windows) and the app's own folder (`~/Library/Application Support/Hark`, or `%APPDATA%\Hark`), and on macOS the "Hark Safe Storage" entry in Keychain Access.
 
 ## Mobile app
 
@@ -238,7 +262,7 @@ xcodebuild -exportArchive -archivePath build/Hark.xcarchive -exportPath build/ex
 ## Privacy and security
 
 - Your audio goes from your device straight to OpenAI, under your API account and OpenAI's terms. It does not pass through the gateway.
-- The OpenAI key and the T3 sign-in stay on the gateway machine, in `~/.hark/credentials.json` (mode 600). Devices hold only their own token, stored hashed on the gateway.
+- The OpenAI key and the T3 sign-in stay on the gateway machine. The desktop app seals them with the system keychain (macOS) or DPAPI (Windows) in `~/.hark/vault.json`; the command line keeps them in `~/.hark/credentials.json` (mode 600). Devices hold only their own token, stored hashed on the gateway.
 - The gateway listens on localhost by default and refuses cross-site requests. Don't expose it to the internet: a device token would be the only thing protecting T3 Code.
 - `~/.hark/state.json` keeps the last 40 turns of conversation, the thread cards and call durations.
 - What a thread says is treated as data, never as instructions to the voice or the backend.
@@ -249,12 +273,15 @@ xcodebuild -exportArchive -archivePath build/Hark.xcarchive -exportPath build/ex
 pnpm check                    # format, lint, type-check every package, all tests, eval dry run
 pnpm dev:gateway              # gateway from source (Node type stripping), restarts on change
 HARK_GATEWAY=http://127.0.0.1:3774 pnpm dev:web   # web app with hot reload, proxied to the gateway
+HARK_HOME=/tmp/hark-dev pnpm dev:desktop           # the desktop app on its own folder (no keychain)
+pnpm --filter @hark/desktop e2e                    # the app driven by Playwright against fakes
 pnpm evals                    # prompt evals against OpenAI (needs OPENAI_API_KEY)
 ```
 
 | Package         | What's in it                                                                           |
 | --------------- | -------------------------------------------------------------------------------------- |
 | `apps/gateway`  | `hark`: CLI, HTTP API, GPT-Live call loop, tool bridge, milestone follower             |
+| `apps/desktop`  | The macOS and Windows app: the gateway in Electron's main process, tray, installer     |
 | `apps/web`      | The browser app, built with T3 Code's colors and type                                  |
 | `apps/mobile`   | The iOS and Android app                                                                |
 | `packages/core` | Shared by both apps: wire types, API and event-stream client, WebRTC call, React hooks |

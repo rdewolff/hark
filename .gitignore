@@ -6,3 +6,4 @@ dist
 apps/mobile/ios
 apps/mobile/android
 coverage
+apps/desktop/release

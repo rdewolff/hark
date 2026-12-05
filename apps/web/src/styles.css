@@ -142,3 +142,24 @@
   -webkit-backdrop-filter: blur(12px) saturate(1.14);
   backdrop-filter: blur(12px) saturate(1.14);
 }
+
+/* The desktop app: the header is the title bar. */
+html[data-desktop] .app-header {
+  -webkit-app-region: drag;
+  user-select: none;
+}
+html[data-desktop] .app-header :is(button, a, input, [role="button"]) {
+  -webkit-app-region: no-drag;
+}
+html[data-desktop="darwin"] .app-header {
+  padding-left: 80px;
+}
+html[data-desktop="win32"] .app-header {
+  padding-right: 140px;
+}
+html[data-desktop] .drag-region {
+  -webkit-app-region: drag;
+}
+html[data-desktop] .drag-region :is(button, a, input, select, label) {
+  -webkit-app-region: no-drag;
+}

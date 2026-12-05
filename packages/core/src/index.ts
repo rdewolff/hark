@@ -1,12 +1,15 @@
 export {
   describeError,
+  describeNotice,
+  SETUP_NOTICES,
   followEvents,
   HarkApi,
   HarkError,
   parsePairingUrl,
   parseSseChunk,
 } from "./api.ts";
-export type { ClientOptions } from "./api.ts";
+export type { Audience, ClientOptions } from "./api.ts";
+export { HarkAdmin } from "./admin.ts";
 export { CallStateMachine, smooth, startCall } from "./call.ts";
 export type {
   Call,
@@ -23,7 +26,19 @@ export { PHASE_LABEL, relativeTime, STATUS_LABEL, toolLabel } from "./labels.ts"
 export { decideStart, START_REQUEST_TTL_MS } from "./startRequest.ts";
 export type { StartContext, StartDecision } from "./startRequest.ts";
 export type {
+  AdminConfig,
+  AdminStatus,
   CardStatus,
+  DeviceInfo,
+  DoctorCheck,
+  DoctorResult,
+  GatewayHost,
+  ListenError,
+  NoticeCode,
+  PairingCodeResult,
+  RemoteStatus,
+  SecretName,
+  T3TargetStatus,
   ErrorBody,
   ErrorCode,
   GatewayCallState,
@@ -32,3 +47,12 @@ export type {
   InboxItem,
   ThreadCard,
 } from "./wire.ts";
+export type {
+  BootState,
+  CallCommand,
+  DesktopBridge,
+  DesktopPrefs,
+  DesktopView,
+  MicrophoneStatus,
+  UpdateState,
+} from "./desktop.ts";

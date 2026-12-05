@@ -8,7 +8,14 @@ import type { HubEvent } from "./wire.ts";
 export interface TrackLike {
   kind: string;
   enabled: boolean;
+  readonly readyState?: string;
   stop(): void;
+  /** Where present, `ended` fires when the device goes away (a headset unplugged). */
+  addEventListener?(type: "ended", listener: () => void): void;
+}
+/** What `addTrack` returns; where it can swap tracks, a lost microphone is replaced in place. */
+export interface SenderLike {
+  replaceTrack?(track: TrackLike | null): Promise<void>;
 }
 export interface MediaStreamLike {
   getTracks(): TrackLike[];
@@ -51,7 +58,8 @@ export type CallPhase = "connecting" | "standby" | "listening" | "speaking" | "w
 
 export type CallEvent =
   | { type: "phase"; phase: CallPhase; reason?: string }
-  | { type: "caption"; role: "user" | "assistant"; text: string; final: boolean };
+  | { type: "caption"; role: "user" | "assistant"; text: string; final: boolean }
+  | { type: "notice"; code: "microphone_lost" };
 
 export interface Call {
   readonly callId: string;
@@ -139,8 +147,45 @@ export async function startCall(
     voiceMeter?.stop();
     voiceMeter = rtc.meter?.(stream);
   });
-  for (const track of microphone.getAudioTracks()) peer.addTrack(track, microphone);
   micMeter = rtc.meter?.(microphone);
+  let muted = false;
+  let disposed = false;
+  // A microphone that goes away mid-call (a headset unplugged) is replaced by the default one,
+  // once, without renegotiating. Where the platform cannot, nothing changes.
+  const watchTrack = (track: TrackLike, sender: SenderLike | undefined) => {
+    let replaced = false;
+    track.addEventListener?.("ended", () => {
+      if (disposed || replaced || !sender?.replaceTrack) return;
+      replaced = true;
+      void (async () => {
+        let next: MediaStreamLike | undefined;
+        const release = () => {
+          for (const t of next?.getTracks() ?? []) t.stop();
+        };
+        try {
+          next = await rtc.getUserMedia();
+          const nextTrack = next.getAudioTracks()[0];
+          if (!nextTrack) throw new Error("no microphone");
+          if (disposed) return release();
+          nextTrack.enabled = !muted;
+          await sender.replaceTrack!(nextTrack);
+          // The call ended while the track was being replaced: `dispose` stopped only the old one.
+          if (disposed) return release();
+          microphone = next;
+          // Mute may have changed during the replacement, when it could only reach the old track.
+          nextTrack.enabled = !muted;
+          micMeter?.stop();
+          micMeter = rtc.meter?.(next);
+          watchTrack(nextTrack, sender);
+        } catch {
+          release();
+          if (!disposed) onEvent({ type: "notice", code: "microphone_lost" });
+        }
+      })();
+    });
+  };
+  for (const track of microphone.getAudioTracks())
+    watchTrack(track, peer.addTrack(track, microphone) as SenderLike | undefined);
 
   // The event channel must exist before the offer is created.
   const channel = peer.createDataChannel("oai-events");
@@ -149,8 +194,6 @@ export async function startCall(
   const closed = new Promise<void>((resolve) => (closedResolve = resolve));
 
   let callId = "";
-  let disposed = false;
-  let muted = false;
   const levelState = { mic: 0, voice: 0, at: Date.now() };
   let levelTimer: ReturnType<typeof setInterval> | undefined;
 

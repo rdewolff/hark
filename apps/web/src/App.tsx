@@ -1,7 +1,7 @@
 import { type HarkApi, PHASE_LABEL, toolLabel } from "@hark/core";
 import { type Connection, useGateway } from "@hark/core/react";
-import { Phone } from "lucide-react";
-import { useEffect } from "react";
+import { Phone, Settings, Smartphone } from "lucide-react";
+import { useEffect, useRef } from "react";
 
 import { CallBar } from "./components/CallBar";
 import { Logo } from "./components/Logo";
@@ -13,8 +13,41 @@ import { Button } from "./components/ui/button";
 import { Kbd } from "./components/ui/kbd";
 import { useBrowserCall } from "./hooks/useCall";
 import { usePairing } from "./hooks/usePairing";
+import { DesktopApp } from "./desktop/DesktopApp";
 import { cn } from "./lib/cn";
+import { desktop } from "./lib/desktop";
 import { webrtcSupported } from "./lib/rtc";
+
+/** What the desktop app adds to the workspace: its own buttons, and a chip that opens Settings. */
+export interface DesktopChrome {
+  chip: "ok" | "not_running" | "reconnect";
+  onChip: () => void;
+  onPairPhone: () => void;
+  onSettings: () => void;
+  /** A sheet (Settings, Pair a phone) covers the call screen: keys go to the sheet. */
+  covered: boolean;
+}
+
+function DesktopChip({ chip, onClick }: { chip: DesktopChrome["chip"]; onClick: () => void }) {
+  const label =
+    chip === "ok" ? "T3 Code" : chip === "not_running" ? "T3 Code isn't running" : "Reconnect";
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className="inline-flex max-w-[55vw] items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs text-muted-foreground hover:bg-accent hover:text-foreground"
+      title={chip === "ok" ? "Connected to T3 Code" : label}
+    >
+      <span
+        className={cn(
+          "size-1.5 shrink-0 rounded-full",
+          chip === "ok" ? "bg-emerald-500" : chip === "not_running" ? "bg-amber-500" : "bg-red-500",
+        )}
+      />
+      <span className="truncate">{label}</span>
+    </button>
+  );
+}
 
 function EnvironmentChip({
   origin,
@@ -55,6 +88,11 @@ function EnvironmentChip({
 }
 
 export function App() {
+  if (desktop) return <DesktopApp bridge={desktop} />;
+  return <BrowserApp />;
+}
+
+function BrowserApp() {
   const pairing = usePairing();
   if (!pairing.api)
     return (
@@ -63,17 +101,31 @@ export function App() {
   return <Workspace api={pairing.api} onUnpair={pairing.unpair} />;
 }
 
-function Workspace({ api, onUnpair }: { api: HarkApi; onUnpair: () => void }) {
-  const gateway = useGateway(api, { onUnauthorized: onUnpair });
-  const call = useBrowserCall(gateway);
+const noop = () => {};
+
+export function Workspace({
+  api,
+  onUnpair,
+  desktop: chrome,
+}: {
+  api: HarkApi;
+  onUnpair?: () => void;
+  desktop?: DesktopChrome;
+}) {
+  const gateway = useGateway(api, { onUnauthorized: onUnpair ?? noop, app: Boolean(chrome) });
+  const call = useBrowserCall(gateway, chrome ? desktop : null);
   const { inCall, toggleMute, hangUp } = call;
+  const covered = chrome?.covered ?? false;
+  const inApp = Boolean(chrome);
 
   useEffect(() => {
-    if (!inCall) return;
+    // Under a sheet, Esc closes the sheet and Space belongs to its controls.
+    if (!inCall || covered) return;
     const onKey = (event: KeyboardEvent) => {
       const typing =
         event.target instanceof HTMLElement &&
-        (event.target.isContentEditable || ["INPUT", "TEXTAREA"].includes(event.target.tagName));
+        (event.target.isContentEditable ||
+          ["INPUT", "TEXTAREA", "SELECT"].includes(event.target.tagName));
       if (event.key === "Escape") void hangUp();
       else if (event.key === " " && !typing && !(event.target instanceof HTMLButtonElement)) {
         event.preventDefault();
@@ -82,7 +134,19 @@ function Workspace({ api, onUnpair }: { api: HarkApi; onUnpair: () => void }) {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [inCall, toggleMute, hangUp]);
+  }, [inCall, covered, toggleMute, hangUp]);
+
+  // The app's window is never reloaded: after a sheet closes (the access level may have changed)
+  // and after a call (minutes of voice), read the gateway's state again.
+  const { refresh } = gateway;
+  const first = useRef(true);
+  useEffect(() => {
+    if (first.current) {
+      first.current = false;
+      return;
+    }
+    if (inApp && !covered && !inCall) void refresh();
+  }, [inApp, covered, inCall, refresh]);
 
   const secure = window.isSecureContext && webrtcSupported();
   const phaseText =
@@ -94,23 +158,51 @@ function Workspace({ api, onUnpair }: { api: HarkApi; onUnpair: () => void }) {
 
   return (
     <div className="flex min-h-full flex-col">
-      <header className="sticky top-0 z-10 flex h-13 items-center justify-between gap-3 border-b px-4 pt-[env(safe-area-inset-top)] surface-glass sm:px-5">
-        <div className="flex items-center gap-2">
-          <Logo className="size-6" />
+      <header className="app-header sticky top-0 z-10 flex h-13 items-center justify-between gap-3 border-b px-4 pt-[env(safe-area-inset-top)] surface-glass sm:px-5">
+        <div className="flex min-w-0 items-center gap-2">
+          <Logo className="size-6 shrink-0" />
           <span className="text-sm font-semibold">Hark</span>
-          <span className="hidden text-xs text-muted-foreground sm:inline">voice for T3 Code</span>
+          {!chrome && (
+            <span className="hidden text-xs text-muted-foreground sm:inline">
+              voice for T3 Code
+            </span>
+          )}
         </div>
-        <EnvironmentChip
-          origin={gateway.snapshot?.environment.origin ?? null}
-          connection={gateway.connection}
-          signedIn={gateway.snapshot?.environment.signedIn ?? false}
-        />
+        {chrome ? (
+          <div className="flex min-w-0 items-center gap-1">
+            <DesktopChip chip={chrome.chip} onClick={chrome.onChip} />
+            <Button
+              variant="ghost-muted"
+              size="icon"
+              onClick={chrome.onPairPhone}
+              aria-label="Pair a phone"
+              title="Pair a phone"
+            >
+              <Smartphone />
+            </Button>
+            <Button
+              variant="ghost-muted"
+              size="icon"
+              onClick={chrome.onSettings}
+              aria-label="Settings"
+              title="Settings"
+            >
+              <Settings />
+            </Button>
+          </div>
+        ) : (
+          <EnvironmentChip
+            origin={gateway.snapshot?.environment.origin ?? null}
+            connection={gateway.connection}
+            signedIn={gateway.snapshot?.environment.signedIn ?? false}
+          />
+        )}
       </header>
 
       <main className="flex-1">
         <div className="mx-auto flex w-full max-w-[46rem] flex-col gap-6 px-4 pt-6 pb-10 sm:px-5">
           <Notices notices={gateway.notices} onDismiss={gateway.dismiss} />
-          {!secure && (
+          {!secure && !chrome && (
             <Notices
               notices={[
                 {
@@ -172,7 +264,7 @@ function Workspace({ api, onUnpair }: { api: HarkApi; onUnpair: () => void }) {
                 <Button
                   size="call"
                   onClick={() => void call.start()}
-                  disabled={!secure || call.phase !== "idle"}
+                  disabled={!secure || call.phase !== "idle" || chrome?.chip === "not_running"}
                   aria-label="Start a voice call"
                 >
                   <Phone />
@@ -221,13 +313,15 @@ function Workspace({ api, onUnpair }: { api: HarkApi; onUnpair: () => void }) {
                 In a call: <Kbd>Space</Kbd> mute · <Kbd>Esc</Kbd> hang up
               </span>
             )}
-            <button
-              type="button"
-              className="underline-offset-2 hover:text-foreground hover:underline"
-              onClick={onUnpair}
-            >
-              Unpair this device
-            </button>
+            {!chrome && onUnpair && (
+              <button
+                type="button"
+                className="underline-offset-2 hover:text-foreground hover:underline"
+                onClick={onUnpair}
+              >
+                Unpair this device
+              </button>
+            )}
           </footer>
         </div>
       </main>

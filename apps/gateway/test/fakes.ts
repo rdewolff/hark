@@ -1,3 +1,4 @@
+import { mkdirSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { WebSocket, WebSocketServer } from "ws";
@@ -46,6 +47,10 @@ export interface FakeOpenAI {
   emit: (event: Record<string, unknown>) => void;
   dropSocket: () => void;
   createStatus: number;
+  /** Status of `GET /v1/models/:id` for a good key. */
+  modelStatus: number;
+  /** Answers the client's SDP offer for real (the loopback call test); else a placeholder. */
+  answer?: (offerSdp: string) => Promise<string>;
   autoClose: boolean;
   close: () => Promise<void>;
 }
@@ -62,6 +67,7 @@ export async function startFakeOpenAI(): Promise<FakeOpenAI> {
     emit: (event) => socket?.send(JSON.stringify(event)),
     dropSocket: () => socket?.terminate(),
     createStatus: 201,
+    modelStatus: 200,
     autoClose: true,
     close: async () => {
       for (const client of wss.clients) client.terminate();
@@ -70,6 +76,20 @@ export async function startFakeOpenAI(): Promise<FakeOpenAI> {
     },
   };
   const server = createServer(async (request: IncomingMessage, response: ServerResponse) => {
+    const model = /^\/v1\/models\/([^/]+)$/.exec(request.url ?? "");
+    if (request.method === "GET" && model) {
+      const status = request.headers.authorization !== "Bearer sk-test" ? 401 : fake.modelStatus;
+      response
+        .writeHead(status, { "content-type": "application/json" })
+        .end(
+          JSON.stringify(
+            status === 200
+              ? { id: decodeURIComponent(model[1]!), object: "model" }
+              : { error: { message: status === 401 ? "Incorrect API key" : "model not found" } },
+          ),
+        );
+      return;
+    }
     if (request.method === "POST" && request.url === "/v1/live/sessions") {
       const body = JSON.parse(await readBody(request)) as Record<string, unknown>;
       if (request.headers.authorization !== "Bearer sk-test") {
@@ -86,12 +106,11 @@ export async function startFakeOpenAI(): Promise<FakeOpenAI> {
       }
       const id = `live_${++counter}`;
       fake.sessions.push({ id, body, headers: request.headers });
-      response.writeHead(201, { "content-type": "application/json" }).end(
-        JSON.stringify({
-          session: { id },
-          transport: { type: "webrtc", sdp: `answer-for-${id}` },
-        }),
-      );
+      const offer = (body.transport as { sdp?: string } | undefined)?.sdp ?? "";
+      const sdp = fake.answer ? await fake.answer(offer) : `answer-for-${id}`;
+      response
+        .writeHead(201, { "content-type": "application/json" })
+        .end(JSON.stringify({ session: { id }, transport: { type: "webrtc", sdp } }));
       return;
     }
     response.writeHead(404).end();
@@ -156,6 +175,13 @@ export interface FakeT3 {
   streams: Map<string, Array<{ cursor: unknown; response: ServerResponse }>>;
   status: number;
   sseResponses: boolean;
+  /** Sign-in: codes a pairing decision accepts, and what was issued and revoked. */
+  signIn: {
+    codes: Set<string>;
+    approvals: Array<{ code: string; access: string }>;
+    issued: string[];
+    revoked: string[];
+  };
   push: (name: string, data: Record<string, unknown>, cursor: string) => void;
   endStreams: () => void;
   close: () => Promise<void>;
@@ -229,6 +255,7 @@ export async function startFakeT3(): Promise<FakeT3> {
     streams: new Map(),
     status: 200,
     sseResponses: false,
+    signIn: { codes: new Set(), approvals: [], issued: [], revoked: [] },
     push: (name, data, cursor) => {
       for (const stream of fake.streams.get(name) ?? []) {
         stream.response.write(
@@ -246,12 +273,78 @@ export async function startFakeT3(): Promise<FakeT3> {
       await new Promise((resolve) => server.close(resolve));
     },
   };
+  const sendJson = (response: ServerResponse, status: number, body: unknown) =>
+    response.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
   const server = createServer(async (request, response) => {
+    const url = new URL(request.url ?? "/", fake.origin);
+    if (request.method === "GET" && url.pathname === "/.well-known/oauth-protected-resource/mcp") {
+      sendJson(response, 200, {
+        resource: `${fake.origin}/mcp`,
+        authorization_servers: [fake.origin],
+        resource_name: "T3 Code",
+      });
+      return;
+    }
+    if (request.method === "GET" && url.pathname === "/.well-known/oauth-authorization-server") {
+      sendJson(response, 200, {
+        issuer: fake.origin,
+        authorization_endpoint: `${fake.origin}/oauth/mcp/authorize`,
+        token_endpoint: `${fake.origin}/oauth/mcp/token`,
+        registration_endpoint: `${fake.origin}/oauth/mcp/register`,
+        revocation_endpoint: `${fake.origin}/oauth/mcp/revoke`,
+      });
+      return;
+    }
+    // For a `t3` stub in another process: mints a code this fake accepts, as `t3` would print it.
+    if (request.method === "POST" && url.pathname === "/test/pairing-code") {
+      const n = fake.signIn.codes.size + fake.signIn.approvals.length + 1;
+      const credential = `T3STUB${String(n).padStart(6, "0")}`;
+      fake.signIn.codes.add(credential);
+      sendJson(response, 200, { id: `cred-${n}`, credential, scopes: [] });
+      return;
+    }
+    if (request.method === "POST" && url.pathname === "/oauth/mcp/register") {
+      await readBody(request);
+      sendJson(response, 201, { client_id: `client-${fake.signIn.issued.length + 1}` });
+      return;
+    }
+    if (request.method === "POST" && url.pathname === "/oauth/mcp/decision") {
+      const body = JSON.parse(await readBody(request)) as {
+        authorization: { redirect_uri: string; state: string };
+        decision: { _tag: string; access: string; code: string };
+      };
+      if (!fake.signIn.codes.has(body.decision.code)) {
+        sendJson(response, 400, { message: "The pairing code is invalid or has expired." });
+        return;
+      }
+      fake.signIn.codes.delete(body.decision.code);
+      fake.signIn.approvals.push({ code: body.decision.code, access: body.decision.access });
+      const redirect = new URL(body.authorization.redirect_uri);
+      redirect.searchParams.set("code", `authcode-${fake.signIn.approvals.length}`);
+      redirect.searchParams.set("state", body.authorization.state);
+      sendJson(response, 200, { redirectTo: redirect.toString() });
+      return;
+    }
+    if (request.method === "POST" && url.pathname === "/oauth/mcp/token") {
+      await readBody(request);
+      const token = `t3-issued-${fake.signIn.issued.length + 1}`;
+      fake.signIn.issued.push(token);
+      sendJson(response, 200, { access_token: token, expires_in: 30 * 86_400 });
+      return;
+    }
+    if (request.method === "POST" && url.pathname === "/oauth/mcp/revoke") {
+      const token = new URLSearchParams(await readBody(request)).get("token");
+      if (token) fake.signIn.revoked.push(token);
+      response.writeHead(200).end();
+      return;
+    }
     if (request.url !== "/mcp" || request.method !== "POST") {
       response.writeHead(404).end();
       return;
     }
-    if (request.headers.authorization !== `Bearer ${TOKEN}` || fake.status === 401) {
+    const bearer = (request.headers.authorization ?? "").slice(7);
+    const issued = fake.signIn.issued.includes(bearer) && !fake.signIn.revoked.includes(bearer);
+    if ((bearer !== TOKEN && !issued) || fake.status === 401) {
       response.writeHead(401).end();
       return;
     }
@@ -329,4 +422,100 @@ export async function startFakeT3(): Promise<FakeT3> {
   const port = await listen(server);
   fake.origin = `http://127.0.0.1:${port}`;
   return fake;
+}
+
+// ---------------------------------------------------------------------------
+// A sealer for tests: reversible, never touches a keychain. `broken` makes `open` fail, as when the
+// keychain entry was deleted; `refuse` makes `seal` throw, as when the keychain is locked.
+
+export function fakeSealer(options: { broken?: boolean; refuse?: boolean } = {}) {
+  const state = { broken: options.broken ?? false, refuse: options.refuse ?? false };
+  return {
+    state,
+    seal(plain: string): string {
+      if (state.refuse) throw new Error("keychain locked");
+      return `sealed:${Buffer.from(plain).toString("base64")}`;
+    },
+    open(sealed: string): string | null {
+      if (state.broken || !sealed.startsWith("sealed:")) return null;
+      return Buffer.from(sealed.slice(7), "base64").toString();
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// A fake `Run`: answers `t3`, `tailscale` and `wsl.exe` from a script of handlers, and records
+// every invocation.
+
+export interface FakeRunCall {
+  file: string;
+  args: string[];
+  input?: string;
+  env?: NodeJS.ProcessEnv;
+  verbatim?: boolean;
+}
+
+export type FakeRunHandler = (
+  call: FakeRunCall,
+) =>
+  | { code?: number; stdout?: string; stderr?: string }
+  | Promise<{ code?: number; stdout?: string; stderr?: string }>;
+
+export function fakeRun(handler: FakeRunHandler) {
+  const calls: FakeRunCall[] = [];
+  const run = async (
+    file: string,
+    args: string[],
+    options: { input?: string; env?: NodeJS.ProcessEnv; verbatim?: boolean; timeoutMs: number },
+  ) => {
+    const call: FakeRunCall = {
+      file,
+      args,
+      ...(options.input === undefined ? {} : { input: options.input }),
+      ...(options.env ? { env: options.env } : {}),
+      ...(options.verbatim ? { verbatim: true } : {}),
+    };
+    calls.push(call);
+    const result = await handler(call);
+    return { code: result.code ?? 0, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
+  };
+  return { run, calls };
+}
+
+/** A fake `t3` behind a Run: `auth pairing create` mints a code the fake T3 accepts. */
+export function fakeT3Cli(t3: FakeT3, options: { fail?: string } = {}) {
+  let counter = 0;
+  return fakeRun((call) => {
+    const line = call.input ?? `${call.args.join(" ")}`;
+    if (options.fail) return { code: 1, stderr: `starting\n${options.fail}\n` };
+    if (/auth pairing create/.test(line)) {
+      counter += 1;
+      const credential = `T3CODE${String(counter).padStart(6, "0")}`;
+      t3.signIn.codes.add(credential);
+      return { stdout: JSON.stringify({ id: `cred-${counter}`, credential, scopes: [] }) };
+    }
+    if (/auth pairing revoke/.test(line)) return { stdout: "" };
+    return { code: 127, stderr: "unknown command" };
+  });
+}
+
+/** A T3 home whose server-runtime.json points at `origin` with a live pid (this process). */
+export function fakeT3Home(
+  dir: string,
+  options: { origin?: string; pid?: number; serverVersion?: string } = {},
+): string {
+  const home = `${dir}/t3home`;
+  mkdirSync(`${home}/userdata`, { recursive: true });
+  if (options.origin)
+    writeFileSync(
+      `${home}/userdata/server-runtime.json`,
+      JSON.stringify({
+        pid: options.pid ?? process.pid,
+        host: "127.0.0.1",
+        port: Number(new URL(options.origin).port),
+        origin: options.origin,
+        serverVersion: options.serverVersion ?? "0.1.13",
+      }),
+    );
+  return home;
 }

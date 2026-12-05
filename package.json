@@ -23,7 +23,9 @@
     "fmt": "oxfmt",
     "fmt:check": "oxfmt --check",
     "check": "pnpm fmt:check && pnpm lint && pnpm typecheck && pnpm test",
-    "evals": "pnpm --filter @hark/evals start"
+    "evals": "pnpm --filter @hark/evals start",
+    "build:desktop": "pnpm build && pnpm --filter @hark/desktop build",
+    "dev:desktop": "pnpm --filter @hark/desktop dev"
   },
   "devDependencies": {
     "oxfmt": "0.70.0",

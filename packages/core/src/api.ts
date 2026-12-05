@@ -1,40 +1,13 @@
+import { HarkError } from "./messages.ts";
 import type { ErrorCode, GatewaySnapshot, HubEvent } from "./wire.ts";
 
-export class HarkError extends Error {
-  override readonly name = "HarkError";
-  readonly code: ErrorCode;
-  readonly status: number;
-  constructor(code: ErrorCode, message: string, status = 0) {
-    super(message);
-    this.code = code;
-    this.status = status;
-  }
-}
-
-/** What to tell the user for each failure, and what fixes it. */
-export function describeError(error: unknown): string {
-  if (!(error instanceof HarkError)) return error instanceof Error ? error.message : String(error);
-  switch (error.code) {
-    case "openai_auth":
-      return "OpenAI rejected the API key, or none is set. Run `hark login` on the host, or set OPENAI_API_KEY.";
-    case "openai_quota":
-      return "OpenAI's rate limit or quota is reached. Try again later or check the API account's billing.";
-    case "live_rejected":
-      return `OpenAI refused the voice session. ${error.message}`;
-    case "t3_unreachable":
-      return "T3 Code isn't reachable from the gateway. Check that T3 Code is running on the host.";
-    case "t3_auth_expired":
-      return "The gateway's T3 Code sign-in expired. Run `hark login` on the host.";
-    case "unauthorized":
-      return "This device is no longer paired. Pair it again with a code from `hark pair`.";
-    case "microphone_denied":
-      return "Microphone access is blocked. Allow it for this site in the browser or system settings.";
-    case "network":
-      return "Can't reach the Hark gateway. Check that `hark serve` is running and this device can reach it.";
-    default:
-      return error.message;
-  }
-}
+export {
+  HarkError,
+  type Audience,
+  describeError,
+  describeNotice,
+  SETUP_NOTICES,
+} from "./messages.ts";
 
 export interface ClientOptions {
   baseUrl: string;
@@ -54,7 +27,8 @@ export class HarkApi {
     this.fetchImpl = options.fetchImpl ?? ((input, init) => fetch(input, init));
   }
 
-  private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  /** One JSON request; errors become `HarkError`s with the gateway's code. */
+  async request<T>(method: string, path: string, body?: unknown): Promise<T> {
     let response: Response;
     try {
       response = await this.fetchImpl(`${this.baseUrl}${path}`, {
