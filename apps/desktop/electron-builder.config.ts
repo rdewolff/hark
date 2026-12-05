@@ -7,6 +7,9 @@ const azure =
   env.AZURE_TRUSTED_SIGNING_ENDPOINT &&
   env.AZURE_TRUSTED_SIGNING_ACCOUNT_NAME &&
   env.AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME &&
+  // Required: the updater accepts an update only when its signer has this name, so a build
+  // signed without it could never be updated.
+  env.AZURE_TRUSTED_SIGNING_PUBLISHER_NAME &&
   env.AZURE_TENANT_ID &&
   env.AZURE_CLIENT_ID &&
   env.AZURE_CLIENT_SECRET
@@ -14,7 +17,7 @@ const azure =
         endpoint: env.AZURE_TRUSTED_SIGNING_ENDPOINT,
         codeSigningAccountName: env.AZURE_TRUSTED_SIGNING_ACCOUNT_NAME,
         certificateProfileName: env.AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME,
-        publisherName: env.AZURE_TRUSTED_SIGNING_PUBLISHER_NAME ?? "",
+        publisherName: env.AZURE_TRUSTED_SIGNING_PUBLISHER_NAME,
       }
     : null;
 

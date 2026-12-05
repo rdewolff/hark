@@ -143,7 +143,9 @@ export class Boot {
       return {
         command: `kill ${pid}`,
         run: async () => {
-          process.kill(pid, "SIGTERM");
+          // Only while it still holds the lock: the blocked screen may be old, and by now the
+          // pid could belong to an unrelated program.
+          if (readLock(this.options.home)?.pid === pid) process.kill(pid, "SIGTERM");
         },
       };
     return null;

@@ -17,12 +17,13 @@ function overlay() {
 
 /** Opens https links outside; everything else is refused. */
 export function openOutside(url: string): void {
-  if (url.startsWith("https://")) void shell.openExternal(url);
+  if (url.startsWith("https://")) void shell.openExternal(url).catch(() => {});
 }
 
 /** Only the app's own page may use the microphone (audio only), pick a speaker, or copy. */
 export function lockDownSession(): void {
-  const allowed = (url: string | undefined) => typeof url === "string" && url.startsWith(ORIGIN);
+  const allowed = (url: string | undefined) =>
+    typeof url === "string" && (url === ORIGIN || url.startsWith(`${ORIGIN}/`));
   session.defaultSession.setPermissionRequestHandler((contents, permission, callback, details) => {
     const url = details.requestingUrl ?? contents.getURL();
     if (!allowed(url)) return callback(false);

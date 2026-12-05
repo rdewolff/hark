@@ -62,9 +62,9 @@ describe("pairing a phone", () => {
     });
     expect(admin.status).toBe(404);
 
-    // Settings lists it, and revokes it.
+    // Esc closes the sheet. Settings lists the phone, and revokes it.
     await page.keyboard.press("Escape");
-    await page.getByRole("button", { name: "Close Pair a phone" }).click();
+    await page.getByRole("dialog", { name: "Pair a phone" }).waitFor({ state: "detached" });
     await page.getByRole("button", { name: "Settings" }).click();
     await page.getByText("Safari on iOS").waitFor();
     await page.getByRole("button", { name: "Revoke" }).click();

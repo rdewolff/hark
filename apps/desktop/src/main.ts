@@ -68,6 +68,7 @@ let shell_:
 if (e2e) (globalThis as { harkShell?: () => typeof shell_ }).harkShell = () => shell_;
 let quitting = false;
 let stopped = false;
+let shuttingDown: Promise<void> | undefined;
 
 if (!app.requestSingleInstanceLock()) {
   app.quit();
@@ -75,10 +76,18 @@ if (!app.requestSingleInstanceLock()) {
   app.on("second-instance", () => showWindow(window));
   if (process.platform === "win32") app.setAppUserModelId("dev.hark.desktop");
   // Never `await` this at top level: Electron holds `ready` until the entry module has evaluated.
-  app.whenReady().then(start, (error: unknown) => {
-    console.error(error);
-    app.exit(1);
-  });
+  app
+    .whenReady()
+    .then(start)
+    .catch((error: unknown) => {
+      // Nothing to show it in: a start that fails ends the app rather than leave a tray-less,
+      // window-less process behind.
+      log.error(
+        `Hark did not start: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`,
+      );
+      console.error(error);
+      app.exit(1);
+    });
 }
 
 async function start(): Promise<void> {
@@ -114,6 +123,27 @@ async function start(): Promise<void> {
   process.on("uncaughtException", (error) => void boot.crashed(error));
   process.on("unhandledRejection", (error) => void boot.crashed(error));
 
+  let presence: Presence | undefined;
+  /**
+   * End the call, flush state, close the listener, release the lock: at most 5 seconds. One run,
+   * however many times quit is asked for.
+   */
+  const shutdown = (): Promise<void> =>
+    (shuttingDown ??= (async () => {
+      const cap = new Promise((resolve) => setTimeout(resolve, 5_000));
+      await Promise.race([boot.stop(), cap]);
+      stopped = true;
+    })());
+  // Quit: the shutdown sequence first, whatever asked to quit (tray, menu, Cmd+Q, an update).
+  // Registered before anything below can fail, so the app can always be quit.
+  app.on("before-quit", (event) => {
+    quitting = true;
+    if (stopped) return;
+    event.preventDefault();
+    void shutdown().finally(() => app.quit());
+  });
+  app.on("will-quit", () => presence?.destroy());
+
   handleScheme(() => boot.app());
   lockDownSession();
   const calls = new CallTracker();
@@ -142,13 +172,6 @@ async function start(): Promise<void> {
     if (name === "start") showWindow(window);
     window?.webContents.send("hark:call.command", name);
   };
-  /** End the call, flush state, close the listener, release the lock: at most 5 seconds. */
-  const shutdown = async () => {
-    if (stopped) return;
-    const cap = new Promise((resolve) => setTimeout(resolve, 5_000));
-    await Promise.race([boot.stop(), cap]);
-    stopped = true;
-  };
   const updates = new Updates({
     enabled: app.isPackaged && !selfTest && !e2e && !process.env.HARK_NO_UPDATES,
     inCall: () => calls.inCall,
@@ -156,8 +179,14 @@ async function start(): Promise<void> {
       quitting = true;
       await shutdown();
     },
+    installFailed: () => {
+      quitting = false;
+      stopped = false;
+      shuttingDown = undefined;
+      void boot.start();
+    },
   });
-  const presence = selfTest
+  presence = selfTest
     ? undefined
     : new Presence({
         prefs,
@@ -238,6 +267,16 @@ async function start(): Promise<void> {
 
   shell_ = { boot, calls, sleep, command, window, presence, prefs };
 
+  // A page that dies takes its call with it: say so to the tray and the sleep blocker, end the
+  // call in the gateway, and load the page again.
+  const page = window;
+  page.webContents.on("render-process-gone", (_event, details) => {
+    log.warn(`The window's page stopped (${details.reason}).`);
+    calls.report({ phase: "idle", muted: false });
+    void calls.hangUp();
+    if (!quitting && details.reason !== "clean-exit" && !page.isDestroyed()) page.reload();
+  });
+
   await window.loadURL(`${ORIGIN}/`);
 
   if (selfTest) {
@@ -258,14 +297,6 @@ async function start(): Promise<void> {
   });
   updates.start();
 
-  // Quit: the shutdown sequence first, whatever asked to quit (tray, menu, Cmd+Q, an update).
-  app.on("before-quit", (event) => {
-    quitting = true;
-    if (stopped) return;
-    event.preventDefault();
-    void shutdown().finally(() => app.quit());
-  });
-  app.on("will-quit", () => presence?.destroy());
   app.on("activate", () => showWindow(window));
   app.on("window-all-closed", () => {
     // The window is only ever hidden; nothing to do.

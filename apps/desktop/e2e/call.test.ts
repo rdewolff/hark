@@ -121,6 +121,27 @@ describe("a call in the app", () => {
       "Quit Hark",
     ]);
 
+    // Muted from the tray, the tray still says so once the 5 seconds a page report is trusted
+    // have passed: the page keeps reporting during a call.
+    await app.app.evaluate(() => (globalThis as any).harkShell().command("toggle-mute"));
+    await page.waitForTimeout(6_500);
+    expect(await app.app.evaluate(() => (globalThis as any).harkShell().calls.view().muted)).toBe(
+      true,
+    );
+    await app.app.evaluate(() => (globalThis as any).harkShell().command("toggle-mute"));
+
+    // Under Settings, Esc closes Settings and the call goes on.
+    await app.app.evaluate(() =>
+      (globalThis as any).harkShell().window.webContents.send("hark:ui.navigate", "settings"),
+    );
+    const settings = page.getByRole("dialog", { name: "Settings" });
+    await settings.waitFor();
+    await page.keyboard.press("Escape");
+    await settings.waitFor({ state: "detached" });
+    await page.waitForTimeout(1_000);
+    expect(await app.app.evaluate(() => (globalThis as any).harkShell().calls.inCall)).toBe(true);
+    expect(await peer!.evaluate(() => (window as any).pc.connectionState)).toBe("connected");
+
     // Closing the window hides it; the call stays connected.
     await app.app.evaluate(() => (globalThis as any).harkShell().window.close());
     await page.waitForTimeout(5_000);

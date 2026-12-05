@@ -6,6 +6,8 @@ import { nextUpdateState, type UpdaterEvent } from "./update-state.ts";
 
 const { autoUpdater } = electronUpdater;
 const EVERY_MS = 4 * 3_600_000;
+/** How long an install may take to quit the app before Hark carries on without it. */
+const INSTALL_GRACE_MS = 15_000;
 
 /**
  * Updates from GitHub Releases (§12.4): downloaded in the background, installed on quit or on
@@ -20,7 +22,10 @@ export class Updates {
     inCall: () => boolean;
     /** The shutdown sequence (end the call, flush, release the lock) before the app quits. */
     beforeInstall: () => Promise<void>;
+    /** The install did not quit the app: bring back what `beforeInstall` stopped. */
+    installFailed: () => void;
   };
+  private installing: ReturnType<typeof setTimeout> | undefined;
 
   constructor(options: Updates["options"]) {
     this.options = options;
@@ -43,7 +48,10 @@ export class Updates {
     autoUpdater.on("update-downloaded", (info) =>
       on({ type: "downloaded", version: info.version }),
     );
-    autoUpdater.on("error", (error) => on({ type: "error", message: error.message }));
+    autoUpdater.on("error", (error) => {
+      on({ type: "error", message: error.message });
+      this.recover();
+    });
     void this.check();
     this.timer = setInterval(() => void this.check(), EVERY_MS);
     this.timer.unref();
@@ -77,7 +85,18 @@ export class Updates {
     if (!this.ready) return;
     if (this.options.inCall()) throw new Error("Hang up first: Hark restarts to update.");
     await this.options.beforeInstall();
+    // `quitAndInstall` returns without quitting when the installer cannot start (its file is
+    // gone, it will not launch). The gateway is stopped by now, so it must come back.
+    this.installing = setTimeout(() => this.recover(), INSTALL_GRACE_MS);
     autoUpdater.quitAndInstall();
+  }
+
+  private recover(): void {
+    if (!this.installing) return;
+    clearTimeout(this.installing);
+    this.installing = undefined;
+    log.warn("The update did not install; Hark keeps running.");
+    this.options.installFailed();
   }
 
   onChange(listener: (state: UpdateState) => void): () => void {
