@@ -195,6 +195,17 @@ export function useCall(gateway: GatewayState, rtc: Rtc, hooks: CallHooks = {}) 
 
   useEffect(() => onEvent((event) => callRef.current?.handleGatewayEvent(event)), [onEvent]);
 
+  // The screen that owns the call went away (setup took its place, the device was unpaired): the
+  // call ends with it, rather than run on with an open microphone and no control on screen.
+  const gone = useRef(false);
+  useEffect(() => {
+    gone.current = false;
+    return () => {
+      gone.current = true;
+      void callRef.current?.hangUp();
+    };
+  }, []);
+
   const start = useCallback(async () => {
     if (callRef.current) return;
     setPhase("connecting");
@@ -227,6 +238,8 @@ export function useCall(gateway: GatewayState, rtc: Rtc, hooks: CallHooks = {}) 
         if (message) notify("info", message);
         setTimeout(() => setPhase((current) => (current === "closed" ? "idle" : current)), 1_200);
       });
+      // Unmounted while the call was connecting.
+      if (gone.current) void callRef.current?.hangUp();
     } catch (error) {
       callRef.current = null;
       setPhase("idle");

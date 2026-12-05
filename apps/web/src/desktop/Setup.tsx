@@ -101,7 +101,11 @@ export function Setup({
   const [step, setStep] = useState<SetupStep>(() => firstStep(status, prefs));
   const advance = (next: AdminStatus | null) => setStep(nextStep(next ?? status, prefs));
 
-  useEffect(() => onWaiting(step === "t3"), [step, onWaiting]);
+  useEffect(() => {
+    onWaiting(step === "t3");
+    // Setup can close on the T3 Code step (a reconnect): the status polling stops with it.
+    return () => onWaiting(false);
+  }, [step, onWaiting]);
 
   if (step === "welcome")
     return (
@@ -231,8 +235,18 @@ export function T3Step({
   const action = useAction();
   const selected = targets.find((t) => t.id === target) ?? targets[0];
   const code_ = errorCode(action.error);
-  const needsCode =
-    showCode || !selected?.selfSignIn || code_ === "t3_cli_missing" || code_ === "t3_cli_failed";
+  const cliError = code_ === "t3_cli_missing" || code_ === "t3_cli_failed";
+  // Once `t3` could not issue a code, the field stays: the next error (a wrong code) must not
+  // hide it and send the next try without one.
+  useEffect(() => {
+    if (cliError) setShowCode(true);
+  }, [cliError]);
+  // The selection can change under this step (a WSL distro chosen below).
+  const selectedId = status.t3.selected;
+  useEffect(() => {
+    if (selectedId) setTarget(selectedId);
+  }, [selectedId]);
+  const needsCode = showCode || !selected?.selfSignIn || cliError;
 
   const connect = () =>
     action.run("connect", async () => {
@@ -279,6 +293,7 @@ export function T3Step({
             <Spinner show={action.busy === "folder"} />
             Look there
           </Button>
+          <ErrorLine error={action.error} />
         </div>
       ) : (
         <LinkButton onClick={() => setFinding(true)}>Can't find T3 Code?</LinkButton>
@@ -353,9 +368,7 @@ export function T3Step({
               <TextField label="Code from T3 Code" value={code} onChange={setCode} mono />
             </div>
           )}
-          {action.error && code_ !== "t3_cli_missing" && code_ !== "t3_cli_failed" && (
-            <ErrorLine error={action.error} />
-          )}
+          {action.error && !cliError && <ErrorLine error={action.error} />}
           <Button
             size="lg"
             className="mt-4 w-full"

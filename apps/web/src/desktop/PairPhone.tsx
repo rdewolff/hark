@@ -311,7 +311,9 @@ export function PhoneSection({
           <p>
             {listen.error === "in_use"
               ? `Port ${currentPort} is used by another program, so phones can't connect.`
-              : `Hark isn't allowed to use port ${currentPort}, so phones can't connect.`}{" "}
+              : listen.error === "denied"
+                ? `Hark isn't allowed to use port ${currentPort}, so phones can't connect.`
+                : `Hark can't listen on ${listen.address} right now, so phones can't connect.`}{" "}
             Calls on this computer still work.
           </p>
           <div className="mt-2 flex flex-wrap items-end gap-2">
@@ -380,6 +382,7 @@ export function PhoneSection({
           </li>
         ))}
       </ul>
+      {!listen.error && <ErrorLine error={action.error} />}
       <Button className="mt-3" onClick={onPairPhone}>
         Pair a phone
       </Button>

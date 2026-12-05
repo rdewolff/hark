@@ -3,9 +3,11 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import { Workspace } from "../App";
 import { Logo } from "../components/Logo";
+import { Button } from "../components/ui/button";
 import { BlockedScreen } from "./BlockedScreen";
 import { PairPhone } from "./PairPhone";
 import { Settings, Sheet } from "./Settings";
+
 import { Setup } from "./Setup";
 import { useAdmin } from "./useAdmin";
 
@@ -81,6 +83,18 @@ function Running({
   const onWaiting = useCallback((waiting: boolean) => setSetupWaiting(waiting), []);
   const close = useCallback(() => setView("main"), []);
 
+  if (!admin.status && admin.error)
+    return (
+      <main className="drag-region flex min-h-full flex-col items-center justify-center gap-3 px-6 text-center">
+        <Logo className="size-10" />
+        <p className="text-sm" role="alert">
+          Hark couldn't read its own state.
+        </p>
+        <Button variant="outline" onClick={() => void admin.refresh()}>
+          Try again
+        </Button>
+      </main>
+    );
   if (!admin.status || !prefs) return <Splash />;
   if (needsSetup(admin.status, prefs))
     return (
@@ -95,6 +109,7 @@ function Running({
           onChip: () => setView("settings"),
           onPairPhone: () => setView("pair-phone"),
           onSettings: () => setView("settings"),
+          covered: view !== "main",
         }}
       />
       {view === "settings" && (

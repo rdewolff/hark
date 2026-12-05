@@ -49,11 +49,6 @@ export function Settings({
   onPairPhone: () => void;
   minutesToday: number | null;
 }) {
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => event.key === "Escape" && onClose();
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
   if (!admin.status) return null;
   return (
     <Sheet title="Settings" onClose={onClose}>
@@ -79,6 +74,11 @@ export function Sheet({
   onClose: () => void;
   children: ReactNode;
 }) {
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => event.key === "Escape" && onClose();
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
   return (
     <div
       role="dialog"
@@ -264,7 +264,14 @@ function OpenAISection({
               <Spinner show={action.busy === "save"} />
               Save
             </Button>
-            <Button variant="ghost-muted" onClick={() => setReplacing(false)}>
+            <Button
+              variant="ghost-muted"
+              onClick={() => {
+                // The typed key is not kept for the next time the form opens.
+                setKey("");
+                setReplacing(false);
+              }}
+            >
               Cancel
             </Button>
           </div>
@@ -284,6 +291,7 @@ function OpenAISection({
           )}
         </div>
       )}
+      {!replacing && <ErrorLine error={action.error} />}
       {status.secrets.cliCopy.openaiApiKey && (
         <CliCopyNote kind="openaiApiKey" inApp={openai.source === "app"} admin={admin} />
       )}
@@ -298,12 +306,19 @@ function CallsSection({ admin }: { admin: AdminState }) {
     void admin.admin.config().then(setConfig);
   }, [admin.admin]);
   if (!config) return null;
+  // Shown at once, and taken back if it was not saved.
   const patch = (next: Partial<AdminConfig>) => {
+    const before = config;
     setConfig({ ...config, ...next });
-    return action.run("patch", async () => setConfig(await admin.act((a) => a.updateConfig(next))));
+    return action.run("patch", async () => {
+      try {
+        setConfig(await admin.act((a) => a.updateConfig(next)));
+      } catch (error) {
+        setConfig(before);
+        throw error;
+      }
+    });
   };
-  const clamp = (value: string, min: number, max: number) =>
-    Math.min(max, Math.max(min, Math.round(Number(value) || min)));
   return (
     <Section title="Calls">
       <RadioRows
@@ -329,7 +344,7 @@ function CallsSection({ admin }: { admin: AdminState }) {
         min={1}
         max={60}
         onCommit={(value) =>
-          void patch({ limits: { ...config.limits, standbyCloseMinutes: clamp(value, 1, 60) } })
+          void patch({ limits: { ...config.limits, standbyCloseMinutes: value } })
         }
       />
       <NumberRow
@@ -337,9 +352,7 @@ function CallsSection({ admin }: { admin: AdminState }) {
         value={config.limits.maxCallMinutes}
         min={5}
         max={240}
-        onCommit={(value) =>
-          void patch({ limits: { ...config.limits, maxCallMinutes: clamp(value, 5, 240) } })
-        }
+        onCommit={(value) => void patch({ limits: { ...config.limits, maxCallMinutes: value } })}
       />
       <ErrorLine error={action.error} />
     </Section>
@@ -357,7 +370,7 @@ function NumberRow({
   value: number;
   min: number;
   max: number;
-  onCommit: (value: string) => void;
+  onCommit: (value: number) => void;
 }) {
   const [text, setText] = useState(String(value));
   useEffect(() => setText(String(value)), [value]);
@@ -370,7 +383,12 @@ function NumberRow({
         max={max}
         value={text}
         onChange={(event) => setText(event.target.value)}
-        onBlur={() => text !== String(value) && onCommit(text)}
+        onBlur={() => {
+          // The field shows what is stored: a number out of range becomes the nearest allowed.
+          const next = Math.min(max, Math.max(min, Math.round(Number(text) || min)));
+          setText(String(next));
+          if (next !== value) onCommit(next);
+        }}
         className="h-8 w-20 rounded-lg border border-input bg-background px-2 text-sm dark:bg-input/32"
       />
     </label>

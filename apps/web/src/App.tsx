@@ -1,7 +1,7 @@
 import { type HarkApi, PHASE_LABEL, toolLabel } from "@hark/core";
 import { type Connection, useGateway } from "@hark/core/react";
 import { Phone, Settings, Smartphone } from "lucide-react";
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 
 import { CallBar } from "./components/CallBar";
 import { Logo } from "./components/Logo";
@@ -24,6 +24,8 @@ export interface DesktopChrome {
   onChip: () => void;
   onPairPhone: () => void;
   onSettings: () => void;
+  /** A sheet (Settings, Pair a phone) covers the call screen: keys go to the sheet. */
+  covered: boolean;
 }
 
 function DesktopChip({ chip, onClick }: { chip: DesktopChrome["chip"]; onClick: () => void }) {
@@ -113,13 +115,17 @@ export function Workspace({
   const gateway = useGateway(api, { onUnauthorized: onUnpair ?? noop, app: Boolean(chrome) });
   const call = useBrowserCall(gateway, chrome ? desktop : null);
   const { inCall, toggleMute, hangUp } = call;
+  const covered = chrome?.covered ?? false;
+  const inApp = Boolean(chrome);
 
   useEffect(() => {
-    if (!inCall) return;
+    // Under a sheet, Esc closes the sheet and Space belongs to its controls.
+    if (!inCall || covered) return;
     const onKey = (event: KeyboardEvent) => {
       const typing =
         event.target instanceof HTMLElement &&
-        (event.target.isContentEditable || ["INPUT", "TEXTAREA"].includes(event.target.tagName));
+        (event.target.isContentEditable ||
+          ["INPUT", "TEXTAREA", "SELECT"].includes(event.target.tagName));
       if (event.key === "Escape") void hangUp();
       else if (event.key === " " && !typing && !(event.target instanceof HTMLButtonElement)) {
         event.preventDefault();
@@ -128,7 +134,19 @@ export function Workspace({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [inCall, toggleMute, hangUp]);
+  }, [inCall, covered, toggleMute, hangUp]);
+
+  // The app's window is never reloaded: after a sheet closes (the access level may have changed)
+  // and after a call (minutes of voice), read the gateway's state again.
+  const { refresh } = gateway;
+  const first = useRef(true);
+  useEffect(() => {
+    if (first.current) {
+      first.current = false;
+      return;
+    }
+    if (inApp && !covered && !inCall) void refresh();
+  }, [inApp, covered, inCall, refresh]);
 
   const secure = window.isSecureContext && webrtcSupported();
   const phaseText =

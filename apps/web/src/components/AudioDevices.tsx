@@ -33,7 +33,10 @@ export function AudioDevices({ onLevel }: { onLevel?: (level: number) => void })
         meter = levelMeter(stream);
         setError(null);
         // Labels are only readable once the microphone is open.
-        setDevices(await navigator.mediaDevices.enumerateDevices());
+        const found = await navigator.mediaDevices.enumerateDevices();
+        // Closed meanwhile: the cleanup has run and would never cancel a loop started now.
+        if (stopped) return;
+        setDevices(found);
         const tick = () => {
           const value = meter?.read() ?? 0;
           setLevel(value);

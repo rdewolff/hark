@@ -158,21 +158,27 @@ export async function startCall(
       if (disposed || replaced || !sender?.replaceTrack) return;
       replaced = true;
       void (async () => {
+        let next: MediaStreamLike | undefined;
+        const release = () => {
+          for (const t of next?.getTracks() ?? []) t.stop();
+        };
         try {
-          const next = await rtc.getUserMedia();
+          next = await rtc.getUserMedia();
           const nextTrack = next.getAudioTracks()[0];
           if (!nextTrack) throw new Error("no microphone");
-          if (disposed) {
-            for (const t of next.getTracks()) t.stop();
-            return;
-          }
+          if (disposed) return release();
           nextTrack.enabled = !muted;
           await sender.replaceTrack!(nextTrack);
+          // The call ended while the track was being replaced: `dispose` stopped only the old one.
+          if (disposed) return release();
           microphone = next;
+          // Mute may have changed during the replacement, when it could only reach the old track.
+          nextTrack.enabled = !muted;
           micMeter?.stop();
           micMeter = rtc.meter?.(next);
           watchTrack(nextTrack, sender);
         } catch {
+          release();
           if (!disposed) onEvent({ type: "notice", code: "microphone_lost" });
         }
       })();

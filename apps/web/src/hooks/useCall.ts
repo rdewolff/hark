@@ -50,8 +50,14 @@ export function useBrowserCall(gateway: GatewayState, bridge?: DesktopBridge | n
     return () => window.removeEventListener("pagehide", abandon);
   }, [abandon]);
 
+  // On every change, and every 2 seconds during a call: the main process trusts a report for 5
+  // seconds, then falls back to what the gateway knows (a page that stopped answering).
   useEffect(() => {
-    bridge?.call.report({ phase, muted });
+    if (!bridge) return;
+    bridge.call.report({ phase, muted });
+    if (phase === "idle" || phase === "closed") return;
+    const timer = setInterval(() => bridge.call.report({ phase, muted }), 2_000);
+    return () => clearInterval(timer);
   }, [bridge, phase, muted]);
 
   const latest = useRef(call);

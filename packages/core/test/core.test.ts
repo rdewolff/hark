@@ -387,6 +387,35 @@ describe("startCall", () => {
     expect(events.some((e) => e.type === "notice")).toBe(false);
   });
 
+  it("closes the new microphone when the call ends while it is being swapped in", async () => {
+    const fake = fakeRtc();
+    let ended: (() => void) | undefined;
+    const lost = {
+      kind: "audio",
+      enabled: true,
+      stop: vi.fn(),
+      addEventListener: (_type: string, listener: () => void) => (ended = listener),
+    };
+    const replacement = { kind: "audio", enabled: true, stop: vi.fn() };
+    let swapped: (() => void) | undefined;
+    const replaceTrack = vi.fn(() => new Promise<void>((resolve) => (swapped = resolve)));
+    let opened = 0;
+    fake.rtc.getUserMedia = async () => {
+      opened += 1;
+      const track = opened === 1 ? lost : replacement;
+      return { getTracks: () => [track], getAudioTracks: () => [track] };
+    };
+    fake.peer.addTrack = vi.fn(() => ({ replaceTrack }));
+    const call = await startCall(fakeApi(), fake.rtc, () => {});
+    ended!();
+    await vi.waitFor(() => expect(replaceTrack).toHaveBeenCalled());
+    call.handleGatewayEvent({ type: "call", callId: "live_1", state: "closed", reason: "ended" });
+    expect(call.phase).toBe("closed");
+    expect(replacement.stop).not.toHaveBeenCalled();
+    swapped!();
+    await vi.waitFor(() => expect(replacement.stop).toHaveBeenCalled());
+  });
+
   it("says so when the microphone cannot be replaced", async () => {
     const fake = fakeRtc();
     let ended: (() => void) | undefined;
