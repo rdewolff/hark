@@ -11,7 +11,7 @@ const config: ExpoConfig = {
   ios: {
     bundleIdentifier: "dev.hark.voice",
     // Raise for every TestFlight upload. The widget extension takes the same number.
-    buildNumber: "2",
+    buildNumber: "3",
     // Signing needs a team; the widget target takes it from here. Not kept in the repository.
     appleTeamId: process.env.APPLE_TEAM_ID,
     supportsTablet: true,
