@@ -23,6 +23,8 @@ export type {
   TrackLike,
 } from "./call.ts";
 export { PHASE_LABEL, relativeTime, STATUS_LABEL, toolLabel } from "./labels.ts";
+export { decideStart, START_REQUEST_TTL_MS } from "./startRequest.ts";
+export type { StartContext, StartDecision } from "./startRequest.ts";
 export type {
   AdminConfig,
   AdminStatus,
