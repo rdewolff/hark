@@ -1,35 +1,52 @@
-// Runs the backend prompt against the cases in cases.ts.
+// Runs the backend prompts against the cases in cases.ts: a call's backend, or a turn's.
 //   OPENAI_API_KEY=… pnpm evals            (model: HARK_EVAL_MODEL, default gpt-6-luna)
 //   pnpm evals --dry-run                   (checks the cases and tool setup offline)
 import { readFileSync } from "node:fs";
 
-import { backendPrompt } from "../../apps/gateway/src/prompts.ts";
+import { MAX_STEPS as TURN_STEPS, turnInput } from "../../apps/gateway/src/brain.ts";
+import { backendPrompt, turnPrompt } from "../../apps/gateway/src/prompts.ts";
 import type { McpTool } from "../../apps/gateway/src/t3.ts";
 import {
+  type BackendTool,
   backendTools,
   DEFAULT_CONFIRM,
   DEFAULT_DIRECT,
   DEFAULT_HIDDEN,
   type FunctionTool,
 } from "../../apps/gateway/src/tools.ts";
-import { CASES, type EvalCase } from "./cases.ts";
+import { CASES, type EvalCase, TURN_BACKGROUND } from "./cases.ts";
 
 const T3_TOOLS = JSON.parse(
   readFileSync(new URL("../fixtures/t3-tools-0.1.13.json", import.meta.url), "utf8"),
 ) as McpTool[];
-const TOOLS = backendTools(T3_TOOLS, {
+const POLICY = {
   direct: new Set(DEFAULT_DIRECT),
   hidden: DEFAULT_HIDDEN,
   confirm: DEFAULT_CONFIRM,
-});
-const NAMES = new Set(TOOLS.flatMap((tool) => (tool.type === "function" ? [tool.name] : [])));
+};
+/** What each mode offers the model: a turn has no call to hang up. */
+const TOOLS: Record<Mode, BackendTool[]> = {
+  call: backendTools(T3_TOOLS, POLICY),
+  turn: backendTools(T3_TOOLS, POLICY, { endCall: false }),
+};
+const NAMES: Record<Mode, Set<string>> = {
+  call: functionNames(TOOLS.call),
+  turn: functionNames(TOOLS.turn),
+};
 const MODEL = process.env.HARK_EVAL_MODEL ?? "gpt-6-luna";
 const BASE = process.env.OPENAI_BASE_URL ?? "https://api.openai.com/v1";
-const MAX_STEPS = 5;
+/** A call's backend gets a few steps per delegation; a turn as many as the gateway gives it. */
+const MAX_STEPS: Record<Mode, number> = { call: 5, turn: TURN_STEPS };
+
+type Mode = "call" | "turn";
 
 interface Call {
   name: string;
   args: Record<string, unknown>;
+}
+
+function functionNames(tools: BackendTool[]): Set<string> {
+  return new Set(tools.flatMap((tool) => (tool.type === "function" ? [tool.name] : [])));
 }
 
 function contains(actual: unknown, expected: unknown): boolean {
@@ -60,6 +77,10 @@ function check(c: EvalCase, calls: Call[], reply: string): string[] {
   }
   for (const name of c.expect.never ?? [])
     if (calls.some((call) => call.name === name)) failures.push(`must not call ${name}`);
+  for (const [name, most] of Object.entries(c.expect.atMost ?? {})) {
+    const count = calls.filter((call) => call.name === name).length;
+    if (count > most) failures.push(`called ${name} ${count} times, at most ${most} allowed`);
+  }
   if (c.expect.reply && !c.expect.reply.test(reply))
     failures.push(`reply ${JSON.stringify(reply)} does not match ${c.expect.reply}`);
   return failures;
@@ -81,15 +102,27 @@ async function respond(
   return (await response.json()) as { id: string; output: Array<Record<string, any>> };
 }
 
+/** The first input, as the gateway builds it for this mode. */
+function firstInput(c: EvalCase): unknown {
+  if ((c.mode ?? "call") === "call")
+    return c.conversation.map((turn) => ({ role: turn.role, content: turn.text }));
+  const request = c.conversation.at(-1)!;
+  const history = c.conversation
+    .slice(0, -1)
+    .map((turn) => ({ role: turn.role, text: turn.text, at: new Date().toISOString() }));
+  return turnInput(c.background ?? TURN_BACKGROUND, history, request.text);
+}
+
 async function run(c: EvalCase): Promise<{ calls: Call[]; reply: string }> {
+  const mode = c.mode ?? "call";
   const calls: Call[] = [];
-  let input: unknown = c.conversation.map((turn) => ({ role: turn.role, content: turn.text }));
+  let input = firstInput(c);
   let previous: string | undefined;
-  for (let step = 0; step < MAX_STEPS; step += 1) {
+  for (let step = 0; step < MAX_STEPS[mode]; step += 1) {
     const result = await respond({
       model: MODEL,
-      instructions: backendPrompt(null),
-      tools: TOOLS,
+      instructions: mode === "turn" ? turnPrompt(null) : backendPrompt(null),
+      tools: TOOLS[mode],
       reasoning: { effort: "low" },
       input,
       ...(previous ? { previous_response_id: previous } : {}),
@@ -122,25 +155,32 @@ async function run(c: EvalCase): Promise<{ calls: Call[]; reply: string }> {
 
 function dryRun(): number {
   let problems = 0;
-  const direct = TOOLS.filter(
-    (tool): tool is FunctionTool => tool.type === "function" && !tool.defer_loading,
-  ).map((tool) => tool.name);
-  console.log(
-    `${T3_TOOLS.length} T3 tools → ${NAMES.size} functions (${direct.length} direct, ${NAMES.size - direct.length} deferred)`,
-  );
+  for (const mode of ["call", "turn"] as const) {
+    const direct = TOOLS[mode]
+      .filter((tool): tool is FunctionTool => tool.type === "function" && !tool.defer_loading)
+      .map((tool) => tool.name);
+    console.log(
+      `${mode}: ${T3_TOOLS.length} T3 tools → ${NAMES[mode].size} functions (${direct.length} direct, ${NAMES[mode].size - direct.length} deferred)`,
+    );
+  }
   for (const name of DEFAULT_DIRECT) {
-    if (NAMES.has(name)) continue;
+    if (NAMES.call.has(name)) continue;
     problems += 1;
     console.log(`✗ direct tool ${name} is not offered by T3`);
   }
   for (const c of CASES) {
+    const mode = c.mode ?? "call";
     const referenced = [
       ...(c.expect.calls ?? []).flatMap((call) => call.anyOf),
       ...(c.expect.never ?? []),
+      ...Object.keys(c.expect.atMost ?? {}),
       ...Object.keys(c.results ?? {}),
     ];
-    const unknown = referenced.filter((name) => !NAMES.has(name));
-    if (unknown.length) {
+    const unknown = referenced.filter((name) => !NAMES[mode].has(name));
+    if (mode === "turn" && c.conversation.at(-1)?.role !== "user") {
+      problems += 1;
+      console.log(`✗ ${c.name}: a turn ends with the user's request`);
+    } else if (unknown.length) {
       problems += 1;
       console.log(`✗ ${c.name}: unknown tools ${unknown.join(", ")}`);
     } else console.log(`✓ ${c.name}`);

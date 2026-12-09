@@ -12,6 +12,7 @@ import { HomeScreen } from "./HomeScreen";
 import { PairScreen } from "./PairScreen";
 import { type Pairing, pairingStore } from "./storage";
 import { useTheme } from "./theme";
+import { shareWithWatch } from "./watch";
 
 export function App() {
   const theme = useTheme();
@@ -19,12 +20,16 @@ export function App() {
   const [pairing, setPairing] = useState<Pairing | null | undefined>(undefined);
 
   useEffect(() => {
-    void pairingStore.load().then(setPairing);
+    void pairingStore.load().then((loaded) => {
+      setPairing(loaded);
+      shareWithWatch(loaded);
+    });
   }, []);
 
   const save = useCallback((next: Pairing | null) => {
     setPairing(next);
     void pairingStore.save(next);
+    shareWithWatch(next);
   }, []);
 
   const api = useMemo(

@@ -18,6 +18,37 @@ function readBody(request: IncomingMessage): Promise<string> {
   });
 }
 
+function readBytes(request: IncomingMessage): Promise<Buffer> {
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = [];
+    request.on("data", (chunk: Buffer) => chunks.push(chunk));
+    request.on("end", () => resolve(Buffer.concat(chunks)));
+  });
+}
+
+export const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** What the fake speech endpoint returns: not real MP3, but bytes a test can recognise. */
+export const FAKE_MP3 = Buffer.from("ID3 fake mp3 audio");
+
+/** A Responses API output item calling a function. */
+export function functionCall(
+  name: string,
+  args: Record<string, unknown> = {},
+  callId = `call_${name}`,
+): Record<string, unknown> {
+  return { type: "function_call", call_id: callId, name, arguments: JSON.stringify(args) };
+}
+
+/** A Responses API output item with the model's reply. */
+export function message(text: string): Record<string, unknown> {
+  return {
+    type: "message",
+    role: "assistant",
+    content: [{ type: "output_text", text, annotations: [] }],
+  };
+}
+
 export async function waitFor<T>(
   check: () => T | undefined | false,
   timeoutMs = 3_000,
@@ -32,7 +63,8 @@ export async function waitFor<T>(
 }
 
 // ---------------------------------------------------------------------------
-// OpenAI: POST /v1/live/sessions and the sideband WebSocket.
+// OpenAI: POST /v1/live/sessions and the sideband WebSocket; for turns, POST /v1/responses,
+// /v1/audio/transcriptions and /v1/audio/speech.
 
 export interface FakeOpenAI {
   baseUrl: string;
@@ -41,9 +73,42 @@ export interface FakeOpenAI {
     body: Record<string, unknown>;
     headers: IncomingMessage["headers"];
   }>;
-  /** Every event the gateway sent on any sideband, in order. */
+  /** Every Responses request, in order, recorded when it arrives. */
+  responses: Array<{ body: Record<string, any>; headers: IncomingMessage["headers"] }>;
+  /** Answers a Responses request with its output items; the fake adds the id (`resp_<n>`). */
+  respond: (
+    body: Record<string, any>,
+  ) =>
+    | { output: Array<Record<string, unknown>> }
+    | Promise<{ output: Array<Record<string, unknown>> }>;
+  responsesStatus: number;
+  transcriptions: Array<{
+    model: string;
+    responseFormat: string | null;
+    fileName: string;
+    fileType: string;
+    bytes: number;
+    headers: IncomingMessage["headers"];
+  }>;
+  /** What every recording says. */
+  transcript: string;
+  transcriptionStatus: number;
+  speech: Array<{ body: Record<string, unknown>; headers: IncomingMessage["headers"] }>;
+  speechStatus: number;
+  /** A 200 from `/v1/responses` or `/v1/audio/transcriptions` that is not JSON, or breaks off. */
+  malformed: "garbage" | "cut" | null;
+  /** Every event the gateway sent on any sideband or primary socket, in order. */
   received: Array<Record<string, unknown>>;
   attachCount: () => number;
+  /** The relay calls' primary sockets (`wss://…/v1/live/sessions`), as they started. */
+  starts: Array<{ session: Record<string, any>; headers: IncomingMessage["headers"] }>;
+  /** The upgrade's answer to a primary socket: 101, or a status that refuses it. */
+  primaryStatus: number;
+  /** When set, `session.start` is answered with this error and the socket closes. */
+  startError?: Record<string, unknown>;
+  /** OpenAI ends the session as it starts: `session.closed` right behind `session.started`. */
+  endAfterStart: boolean;
+  /** Sends to the socket that connected last, sideband or primary. */
   emit: (event: Record<string, unknown>) => void;
   dropSocket: () => void;
   createStatus: number;
@@ -62,8 +127,20 @@ export async function startFakeOpenAI(): Promise<FakeOpenAI> {
   const fake: FakeOpenAI = {
     baseUrl: "",
     sessions: [],
+    responses: [],
+    respond: () => ({ output: [message("OK.")] }),
+    responsesStatus: 200,
+    transcriptions: [],
+    transcript: "What's running?",
+    transcriptionStatus: 200,
+    speech: [],
+    speechStatus: 200,
+    malformed: null,
     received: [],
     attachCount: () => attaches,
+    starts: [],
+    primaryStatus: 101,
+    endAfterStart: false,
     emit: (event) => socket?.send(JSON.stringify(event)),
     dropSocket: () => socket?.terminate(),
     createStatus: 201,
@@ -75,7 +152,83 @@ export async function startFakeOpenAI(): Promise<FakeOpenAI> {
       await new Promise((resolve) => server.close(resolve));
     },
   };
+  const fail = (response: ServerResponse, status: number) =>
+    response
+      .writeHead(status, { "content-type": "application/json" })
+      .end(JSON.stringify({ error: { message: `failed with ${status}` } }));
+  /** A 200 with `body`, or, when `malformed` says so, one that is not JSON or breaks off. */
+  const ok = (response: ServerResponse, body: unknown) => {
+    if (fake.malformed === "garbage") {
+      response.writeHead(200, { "content-type": "application/json" }).end("<html>oops</html>");
+      return;
+    }
+    if (fake.malformed === "cut") {
+      response.writeHead(200, { "content-type": "application/json", "content-length": "1000" });
+      response.write(JSON.stringify(body).slice(0, 10));
+      setTimeout(() => response.socket?.destroy(), 10);
+      return;
+    }
+    response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(body));
+  };
   const server = createServer(async (request: IncomingMessage, response: ServerResponse) => {
+    if (
+      request.method === "POST" &&
+      request.url?.startsWith("/v1/") &&
+      request.url !== "/v1/live/sessions"
+    ) {
+      if (request.headers.authorization !== "Bearer sk-test") {
+        await readBytes(request);
+        fail(response, 401);
+        return;
+      }
+    }
+    if (request.method === "POST" && request.url === "/v1/responses") {
+      const body = JSON.parse(await readBody(request)) as Record<string, any>;
+      fake.responses.push({ body, headers: request.headers });
+      const index = fake.responses.length;
+      if (fake.responsesStatus !== 200) {
+        fail(response, fake.responsesStatus);
+        return;
+      }
+      const { output } = await fake.respond(body);
+      ok(response, { id: `resp_${index}`, object: "response", status: "completed", output });
+      return;
+    }
+    if (request.method === "POST" && request.url === "/v1/audio/transcriptions") {
+      // Parsed the way fetch parses multipart, so the file arrives as OpenAI would see it.
+      const form = await new Request("http://fake/", {
+        method: "POST",
+        headers: { "content-type": request.headers["content-type"] ?? "" },
+        body: new Uint8Array(await readBytes(request)),
+      }).formData();
+      const file = form.get("file") as File;
+      fake.transcriptions.push({
+        model: String(form.get("model")),
+        responseFormat: form.get("response_format") as string | null,
+        fileName: file.name,
+        fileType: file.type,
+        bytes: file.size,
+        headers: request.headers,
+      });
+      if (fake.transcriptionStatus !== 200) {
+        fail(response, fake.transcriptionStatus);
+        return;
+      }
+      ok(response, { text: fake.transcript, usage: { type: "duration", seconds: 2 } });
+      return;
+    }
+    if (request.method === "POST" && request.url === "/v1/audio/speech") {
+      fake.speech.push({
+        body: JSON.parse(await readBody(request)) as Record<string, unknown>,
+        headers: request.headers,
+      });
+      if (fake.speechStatus !== 200) {
+        fail(response, fake.speechStatus);
+        return;
+      }
+      response.writeHead(200, { "content-type": "audio/mpeg" }).end(FAKE_MP3);
+      return;
+    }
     const model = /^\/v1\/models\/([^/]+)$/.exec(request.url ?? "");
     if (request.method === "GET" && model) {
       const status = request.headers.authorization !== "Bearer sk-test" ? 401 : fake.modelStatus;
@@ -116,11 +269,72 @@ export async function startFakeOpenAI(): Promise<FakeOpenAI> {
     response.writeHead(404).end();
   });
   const wss = new WebSocketServer({ noServer: true });
+  const closeOnRequest = (ws: WebSocket, event: Record<string, unknown>) => {
+    if (event.type !== "session.close" || !fake.autoClose) return;
+    ws.send(
+      JSON.stringify({
+        type: "session.closed",
+        event_id: `evt_closed_${Date.now()}`,
+        reason: "close_requested",
+        usage: { seconds: 42 },
+      }),
+    );
+    setTimeout(() => ws.close(1000), 5);
+  };
   server.on("upgrade", (request, upgradeSocket, head) => {
-    if (
-      !/^\/v1\/live\/sessions\/[^/]+\/attach$/.test(request.url ?? "") ||
-      request.headers.authorization !== "Bearer sk-test"
-    ) {
+    const authorized = request.headers.authorization === "Bearer sk-test";
+    if (request.url === "/v1/live/sessions") {
+      // The primary socket, as a relay call opens it: refused with a status the client can read.
+      const status = authorized ? fake.primaryStatus : 401;
+      if (status !== 101) {
+        upgradeSocket.end(`HTTP/1.1 ${status} Refused\r\nContent-Length: 0\r\n\r\n`);
+        return;
+      }
+      wss.handleUpgrade(request, upgradeSocket, head, (ws) => {
+        socket = ws;
+        ws.on("message", (data) => {
+          const event = JSON.parse(data.toString()) as Record<string, any>;
+          fake.received.push(event);
+          if (event.type === "session.start") {
+            fake.starts.push({ session: event.session, headers: request.headers });
+            if (fake.startError) {
+              ws.send(
+                JSON.stringify({ type: "error", event_id: "evt_err", error: fake.startError }),
+              );
+              setTimeout(() => ws.close(1008), 5);
+              return;
+            }
+            const id = `live_${++counter}`;
+            // Corked, so that both events arrive in one read when the session ends at once.
+            const tcp = (ws as unknown as { _socket: import("node:net").Socket })._socket;
+            tcp.cork();
+            // As OpenAI does: the resolved configuration comes back whole.
+            ws.send(
+              JSON.stringify({
+                type: "session.started",
+                event_id: `evt_started_${id}`,
+                session: { ...event.session, id, status: "active" },
+              }),
+            );
+            if (fake.endAfterStart) {
+              ws.send(
+                JSON.stringify({
+                  type: "session.closed",
+                  event_id: `evt_closed_${id}`,
+                  reason: "server_error",
+                  usage: { seconds: 0 },
+                }),
+              );
+              setTimeout(() => ws.close(1000), 5);
+            }
+            tcp.uncork();
+          }
+          closeOnRequest(ws, event);
+        });
+      });
+      return;
+    }
+    if (!/^\/v1\/live\/sessions\/[^/]+\/attach$/.test(request.url ?? "") || !authorized) {
       upgradeSocket.destroy();
       return;
     }
@@ -130,17 +344,7 @@ export async function startFakeOpenAI(): Promise<FakeOpenAI> {
       ws.on("message", (data) => {
         const event = JSON.parse(data.toString()) as Record<string, unknown>;
         fake.received.push(event);
-        if (event.type === "session.close" && fake.autoClose) {
-          ws.send(
-            JSON.stringify({
-              type: "session.closed",
-              event_id: `evt_closed_${Date.now()}`,
-              reason: "close_requested",
-              usage: { seconds: 42 },
-            }),
-          );
-          setTimeout(() => ws.close(1000), 5);
-        }
+        closeOnRequest(ws, event);
       });
     });
   });
@@ -175,6 +379,8 @@ export interface FakeT3 {
   streams: Map<string, Array<{ cursor: unknown; response: ServerResponse }>>;
   status: number;
   sseResponses: boolean;
+  /** How long `tools/list` takes to answer. */
+  listDelayMs: number;
   /** Sign-in: codes a pairing decision accepts, and what was issued and revoked. */
   signIn: {
     codes: Set<string>;
@@ -254,6 +460,7 @@ export async function startFakeT3(): Promise<FakeT3> {
     calls: [],
     streams: new Map(),
     status: 200,
+    listDelayMs: 0,
     sseResponses: false,
     signIn: { codes: new Set(), approvals: [], issued: [], revoked: [] },
     push: (name, data, cursor) => {
@@ -369,6 +576,7 @@ export async function startFakeT3(): Promise<FakeT3> {
     };
     switch (message.method) {
       case "tools/list": {
+        if (fake.listDelayMs) await sleep(fake.listDelayMs);
         const cursor = message.params.cursor as string | undefined;
         const half = Math.ceil(fake.tools.length / 2);
         await reply(

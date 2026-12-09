@@ -74,6 +74,7 @@ flowchart LR
 - **The backend model** calls T3 Code's tools: the same tools T3 offers any outside agent, with their names and descriptions unchanged.
 - **`hark serve`** runs next to T3 Code. It holds the OpenAI key and the T3 sign-in, runs those tool calls against T3 on localhost, and follows T3's events so it can tell you when a thread finishes, fails, or asks you something.
 - **The apps** only carry your audio and show captions and thread cards. They hold no keys.
+- **A watch** has no WebRTC, so it holds no call of that kind. It sends one recorded or typed request to `hark serve`, through the iPhone app, and the same backend model and tools answer it ([Apple Watch](#apple-watch)).
 
 [SPEC.md](SPEC.md) has the full design, what has been verified, and the open questions.
 
@@ -217,12 +218,15 @@ Hark can't approve permission prompts: T3 Code doesn't let outside agents do tha
 | `live.model`, `live.voice`                      | `"gpt-live-1.1"`, `"marin"` | GPT-Live model and voice.                                                                      |
 | `live.idleTimeoutS`                             | `30`                        | Seconds of silence before the session drops to the cheaper standby rate.                       |
 | `backend.model`, `backend.reasoningEffort`      | `"gpt-6-luna"`, `"low"`     | The model that operates T3 Code.                                                               |
+| `turns.transcriptionModel`                      | `"gpt-transcribe"`          | Transcribes a request recorded on a watch, which is answered without a call.                   |
+| `turns.speechModel`                             | `"gpt-4o-mini-tts"`         | Reads the answer to such a request aloud. OpenAI ends its models on 6 January 2027.            |
+| `turns.voice`                                   | `null`                      | Voice of that answer. `null`: `live.voice` if the speech model has it, else `"marin"`.         |
 | `announce`                                      | `"mine"`                    | `"mine"`: threads started or messaged by voice. `"all"`: every top-level thread.               |
 | `limits.maxCallMinutes`                         | `60`                        | Hang up after this long.                                                                       |
 | `limits.standbyCloseMinutes`                    | `10`                        | Hang up after this long in standby with no thread running.                                     |
 | `instructions.live`, `instructions.backend`     | `null`                      | Text added to the built-in prompts, for example a language.                                    |
 | `tools.direct`, `tools.hidden`, `tools.confirm` | built-in lists              | Replace which T3 tools load up front, which are never offered, and which need a spoken yes.    |
-| `history`                                       | `true`                      | Keep the last 40 conversation turns for the next call. `hark serve --no-history` turns it off. |
+| `history`                                       | `true`                      | Keep the last 40 conversation turns for the next call or request. `--no-history` turns it off. |
 | `t3Home`                                        | `T3CODE_HOME` or `~/.t3`    | T3 Code's data folder, for an app that doesn't see your shell's variables.                     |
 | `t3Target`                                      | `null`                      | Which T3 Code voice controls: `null` for this computer's, `"wsl:<distro>"` for one in WSL.     |
 | `t3AutoRenew`                                   | `true`                      | Renew the T3 Code sign-in before it ends, at the same access level.                            |
@@ -261,9 +265,20 @@ xcodebuild -exportArchive -archivePath build/Hark.xcarchive -exportPath build/ex
 
 **CarPlay.** Open Hark on the car's screen and a call starts: the phone's own call, which the app shows too. The car shows whether Hark is connecting, listening, speaking or working, with **Mute** and **End**, and nothing from the conversation. A call started from the car ends when you leave the car; after you end a call, nothing restarts until you open Hark again or press **Call**. It needs Apple's CarPlay entitlement for voice-based conversational apps (iOS 26.4 or later), which Apple grants on request at <https://developer.apple.com/contact/request/carplay/>. Until then builds leave it out, and TestFlight works exactly as above. Once it is granted, enable it for `dev.hark.voice` in your developer account and prebuild with `HARK_CARPLAY_ENTITLEMENT=1 npx expo prebuild -p ios --clean`. [SPEC-CARPLAY.md](SPEC-CARPLAY.md) has the design and what has been verified.
 
+### Apple Watch
+
+The iPhone app carries a watch app (watchOS 11 or later). Tap, speak, tap to send: the answer comes back as text and is spoken once. You can also type, dictate or scribble, see the threads, and clear what happened while you were away. There is nothing to set up on the watch: it takes the pairing from the iPhone app.
+
+A watch usually can't reach the gateway itself (there is no Tailscale for watchOS), so it sends through Hark on the iPhone, which answers without being opened, with the phone locked in a pocket. That works once Hark has been opened on the iPhone with a version that has the watch app: opening it hands the pairing to the part that answers the watch. When the gateway's address does answer from the watch, it goes direct, and a live call on the watch (experimental) is offered on its Threads screen. [SPEC-WATCH.md](SPEC-WATCH.md) has the design and what has been verified.
+
+The watch app is a third bundle identifier, `dev.hark.voice.watch`, with the same build number. The TestFlight recipe above is unchanged: the archive carries the watch app, and Xcode registers its identifier on the first export as it does the widget's. A signed device build needs `APPLE_TEAM_ID`, as for the widget.
+
+`pnpm --filter @hark/mobile test:watch` runs the watch's and the relay's Swift logic on the Mac (it needs Node, for the stub gateway in `apps/mobile/test/watch`). `apps/mobile/test/watch/ui/run.sh` runs the simulator checks.
+
 ## Privacy and security
 
-- Your audio goes from your device straight to OpenAI, under your API account and OpenAI's terms. It does not pass through the gateway.
+- On a call from the browser or the phone app, your audio goes from your device straight to OpenAI, under your API account and OpenAI's terms. It does not pass through the gateway.
+- A watch can't reach OpenAI that way, so its audio passes through the gateway, in memory: a request recorded on the watch on its way to OpenAI's transcription, its spoken answer on the way back, and both directions of a call made from the watch (experimental). The gateway never writes audio to disk or logs it.
 - The OpenAI key and the T3 sign-in stay on the gateway machine. The desktop app seals them with the system keychain (macOS) or DPAPI (Windows) in `~/.hark/vault.json`; the command line keeps them in `~/.hark/credentials.json` (mode 600). Devices hold only their own token, stored hashed on the gateway.
 - The gateway listens on localhost by default and refuses cross-site requests. Don't expose it to the internet: a device token would be the only thing protecting T3 Code.
 - `~/.hark/state.json` keeps the last 40 turns of conversation, the thread cards and call durations.
@@ -285,7 +300,7 @@ pnpm evals                    # prompt evals against OpenAI (needs OPENAI_API_KE
 | `apps/gateway`  | `hark`: CLI, HTTP API, GPT-Live call loop, tool bridge, milestone follower             |
 | `apps/desktop`  | The macOS and Windows app: the gateway in Electron's main process, tray, installer     |
 | `apps/web`      | The browser app, built with T3 Code's colors and type                                  |
-| `apps/mobile`   | The iOS and Android app                                                                |
+| `apps/mobile`   | The iOS and Android app, with the CarPlay screen and the Apple Watch app               |
 | `packages/core` | Shared by both apps: wire types, API and event-stream client, WebRTC call, React hooks |
 | `evals`         | Conversations in, expected tool calls out, against T3's real tool schemas              |
 

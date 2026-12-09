@@ -10,6 +10,7 @@ import {
   startCall,
 } from "../src/call.ts";
 import { relativeTime, toolLabel } from "../src/labels.ts";
+import { RELAY_FRAME } from "../src/wire.ts";
 
 describe("parsing", () => {
   it("splits SSE frames and keeps the remainder", () => {
@@ -67,6 +68,72 @@ describe("HarkApi", () => {
       fetchImpl: (async () => Promise.reject(new TypeError("offline"))) as typeof fetch,
     });
     await expect(api.state()).rejects.toMatchObject({ code: "network" });
+  });
+
+  it("sends a turn as JSON text or as a recording", async () => {
+    const sent: Array<{ url: string; init: RequestInit }> = [];
+    const api = new HarkApi({
+      baseUrl: "http://gw",
+      token: "tok",
+      fetchImpl: (async (url: string, init: RequestInit) => {
+        sent.push({ url, init });
+        return new Response(JSON.stringify({ turnId: "turn_1", reply: "Done." }));
+      }) as typeof fetch,
+    });
+    expect(await api.turn({ text: "What's running?" })).toMatchObject({ reply: "Done." });
+    await api.turn({ text: "Hi", speak: true });
+    const recording = new Uint8Array([0, 0, 0, 0x18]).buffer;
+    await api.turn({ audio: recording, type: "audio/mp4" });
+    await api.turn({ audio: recording, type: "audio/x-m4a", speak: false });
+    // The reply the user answers: in the body for text, in the query for a recording.
+    await api.turn({ text: "Yes, delete it.", answers: "turn_1" });
+    await api.turn({ audio: recording, type: "audio/mp4", speak: false, answers: "turn_1" });
+
+    expect(sent.map((s) => s.url)).toEqual([
+      "http://gw/v1/turns",
+      "http://gw/v1/turns",
+      "http://gw/v1/turns",
+      "http://gw/v1/turns?speak=0",
+      "http://gw/v1/turns",
+      "http://gw/v1/turns?speak=0&answers=turn_1",
+    ]);
+    expect(sent[0]!.init.body).toBe('{"text":"What\'s running?"}');
+    expect(sent[1]!.init.body).toBe('{"text":"Hi","speak":true}');
+    expect(sent[4]!.init.body).toBe('{"text":"Yes, delete it.","answers":"turn_1"}');
+    expect(sent[2]!.init).toMatchObject({
+      method: "POST",
+      body: recording,
+      headers: { "content-type": "audio/mp4", authorization: "Bearer tok" },
+    });
+  });
+
+  it("empties the inbox and maps a turn's errors", async () => {
+    const calls: string[] = [];
+    const api = new HarkApi({
+      baseUrl: "http://gw",
+      fetchImpl: (async (url: string, init: RequestInit) => {
+        calls.push(`${init.method} ${url}`);
+        return url.endsWith("/v1/inbox")
+          ? new Response(null, { status: 204 })
+          : new Response(
+              JSON.stringify({ error: { code: "no_speech", message: "Nothing was said." } }),
+              { status: 422 },
+            );
+      }) as typeof fetch,
+    });
+    await expect(api.clearInbox()).resolves.toBeUndefined();
+    expect(calls).toEqual(["DELETE http://gw/v1/inbox"]);
+    await expect(api.turn({ text: "x" })).rejects.toMatchObject({ code: "no_speech", status: 422 });
+  });
+
+  it("numbers relay frames as the contract does", () => {
+    expect(RELAY_FRAME).toEqual({
+      audio: 0x01,
+      session: 0x02,
+      hub: 0x03,
+      flush: 0x04,
+      keepalive: 0x05,
+    });
   });
 
   it("stores the token after pairing", async () => {

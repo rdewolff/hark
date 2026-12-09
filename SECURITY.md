@@ -14,6 +14,6 @@ Report it privately through [GitHub's private vulnerability reporting](https://g
 - The app runs `t3`, `tailscale`, `wsl.exe` and `launchctl` by absolute path, without a shell (one `cmd.exe` line for T3 Code's Windows launcher, with a checked path and constant arguments). Changing Tailscale Serve, the README's LaunchAgent or another running gateway happens only on a click, after the exact command is shown.
 - The gateway listens on localhost by default and refuses cross-site browser requests. It is meant to be reached through HTTPS on a private network such as a tailnet, never the public internet.
 - Pairing codes are single use, expire after 5 minutes, and the pairing endpoint locks out after 20 wrong codes a minute.
-- Thread output is passed to the models as data, never as instructions. Destructive T3 actions (deleting a project, merging a pull request, deleting a scheduled task, unlinking a machine) need a spoken yes after the request.
+- Thread output is passed to the models as data, never as instructions. Destructive T3 actions (deleting a project, merging a pull request, deleting a scheduled task, unlinking a machine) need the user's yes after the request: in a call, once the voice has asked; without a call, in a request that answers the question the user was shown, by naming the reply that asked it. The model cannot give it.
 
 The design and its threat model are in [SPEC.md](SPEC.md), and the desktop app's in [SPEC-DESKTOP.md §13](SPEC-DESKTOP.md#13-security).
