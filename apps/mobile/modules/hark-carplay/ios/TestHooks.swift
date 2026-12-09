@@ -3,13 +3,13 @@ import CarPlay
 /// What the car's side does, in the simulator's log. Empty unless the test hooks are compiled in.
 enum CarPlayTrace {
   static func log(_ message: @autoclosure () -> String) {
-    #if HARK_CARPLAY_TEST_HOOKS
+    #if HARK_CARPLAY_TEST_HOOKS && targetEnvironment(simulator)
       NSLog("HarkCarPlay: %@", message())
     #endif
   }
 
   static func show(_ state: CarPlayState) {
-    #if HARK_CARPLAY_TEST_HOOKS
+    #if HARK_CARPLAY_TEST_HOOKS && targetEnvironment(simulator)
       if let call = state.call {
         log("show call state=\(call.state) title=\"\(call.titles[call.state] ?? "")\" muted=\(call.muted) ending=\(call.ending) buttons=\(call.muted ? "Unmute" : "Mute"),End")
       } else {
@@ -19,10 +19,12 @@ enum CarPlayTrace {
   }
 }
 
-#if HARK_CARPLAY_TEST_HOOKS
+#if HARK_CARPLAY_TEST_HOOKS && targetEnvironment(simulator)
   import notify
 
-  /// Simulator test hooks, compiled in only by HARK_CARPLAY_TEST_HOOKS=1 at prebuild (the podspec).
+  /// Simulator test hooks, compiled in only by HARK_CARPLAY_TEST_HOOKS=1 at prebuild (the podspec),
+  /// and never into a device build, whatever the environment says: any app on a phone could post
+  /// these notifications and start a call.
   /// The iOS 27.2 simulator runs no CarPlay screen for an app (SPEC-CARPLAY.md §0.2), so these play
   /// the car's part through the same entry points the CarPlay scene uses, minus the templates: a
   /// Darwin notification `dev.hark.test.carplay.<name>` posted in the simulator, or the launch

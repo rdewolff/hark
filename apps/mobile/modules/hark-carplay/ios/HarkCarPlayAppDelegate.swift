@@ -7,7 +7,7 @@ public class HarkCarPlayAppDelegate: ExpoAppDelegateSubscriber {
     MainActor.assumeIsolated { SharedReactRoot.adopt(rootView) }
   }
 
-  #if HARK_CARPLAY_TEST_HOOKS
+  #if HARK_CARPLAY_TEST_HOOKS && targetEnvironment(simulator)
     public func application(
       _ application: UIApplication,
       didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
