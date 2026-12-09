@@ -18,8 +18,8 @@ final class FakeGateway: RelayEngine.Gateway {
     pending.removeFirst()(RelayEngine.HTTPResponse(status: status, body: body))
   }
 
-  func fail(_ reason: String) {
-    pending.removeFirst()(.unreachable(reason, neverSent: false))
+  func fail(_ reason: String, neverSent: Bool) {
+    pending.removeFirst()(.unreachable(reason, neverSent: neverSent))
   }
 }
 
@@ -28,13 +28,25 @@ final class FakeOutbox: RelayEngine.Outbox {
   var isReachable = true
   /// Messages after this many are not acknowledged (the watch went away mid-answer).
   var acknowledgeUpTo = Int.max
+  /// The watch's acknowledgements wait until `release()`: an answer stays on its way.
+  var holding = false
   var sent: [LinkMessage] = []
   var queued: [LinkMessage] = []
   var files: [(data: Data, metadata: [String: Any])] = []
+  private var held: [(Bool) -> Void] = []
 
   func send(_ message: [String: Any], completion: @escaping (Bool) -> Void) {
     sent.append(LinkMessage(message)!)
-    completion(sent.count <= acknowledgeUpTo)
+    if holding {
+      held.append(completion)
+    } else {
+      completion(sent.count <= acknowledgeUpTo)
+    }
+  }
+
+  func release() {
+    holding = false
+    while !held.isEmpty { held.removeFirst()(true) }
   }
 
   func enqueue(_ message: [String: Any]) {
@@ -49,12 +61,28 @@ final class FakeOutbox: RelayEngine.Outbox {
 @Suite struct RelayEngineTests {
   let gateway = FakeGateway()
   let outbox = FakeOutbox()
-  var pairing: RelayEngine.Pairing? = RelayEngine.Pairing(baseUrl: "https://mac.tail.ts.net:8443", token: "tok")
-  var busy: [Bool] = []
+  var pairing: RelayEngine.Pairing? = RelayEngine.Pairing(
+    baseUrl: "https://mac.tail.ts.net:8443", token: "tok", pairingId: "p1")
+  /// The ledger's file, as the app keeps it in Application Support.
+  let ledgerFile = FileManager.default.temporaryDirectory
+    .appending(path: "hark-relay-tests-\(UUID().uuidString)/turns.json")
 
-  func engine(paired: Bool = true, onBusy: @escaping (Bool) -> Void = { _ in }) -> RelayEngine {
+  func engine(
+    paired: Bool = true, ledger: TurnLedger? = nil, now: @escaping () -> Date = Date.init,
+    onBusy: @escaping (Bool) -> Void = { _ in }
+  ) -> RelayEngine {
     let pairing = paired ? self.pairing : nil
-    return RelayEngine(gateway: gateway, outbox: outbox, pairing: { pairing }, onBusy: onBusy)
+    return RelayEngine(
+      gateway: gateway, outbox: outbox, pairing: { pairing },
+      ledger: ledger ?? TurnLedger(file: ledgerFile, now: now), now: now, onBusy: onBusy)
+  }
+
+  func poll(_ relay: RelayEngine, _ id: String) -> LinkAck? {
+    LinkAck(relay.handle(LinkMessage.poll(id: id).dictionary))
+  }
+
+  func turn(_ id: String, _ text: String = "Start a thread to fix the login bug") -> [String: Any] {
+    LinkMessage.request(LinkRequest(id: id, route: .turn, text: text, speak: true)).dictionary
   }
 
   @Test func refusesWithoutAPairing() {
@@ -96,6 +124,22 @@ final class FakeOutbox: RelayEngine.Outbox {
     let body = try JSONSerialization.jsonObject(with: #require(request.body)) as? [String: Any]
     #expect(body?["text"] as? String == "Stop the migration")
     #expect(body?["speak"] as? Bool == true)
+    #expect(body?["answers"] == nil, "answers nothing when the watch showed nothing")
+  }
+
+  /// The reply the user saw, which the next message answers: in the body, or next to `speak=0`.
+  @Test func saysWhichReplyATurnAnswers() throws {
+    let relay = engine()
+    _ = relay.handle(
+      LinkMessage.request(LinkRequest(id: "t", route: .turn, text: "Yes, stop it", speak: true, answers: "turn_9")).dictionary)
+    let typed = try #require(gateway.requests.first)
+    let body = try JSONSerialization.jsonObject(with: #require(typed.body)) as? [String: Any]
+    #expect(body?["answers"] as? String == "turn_9")
+    _ = relay.handle(LinkMessage.upload(id: "r", index: 0, data: Data(repeating: 1, count: 100)).dictionary)
+    _ = relay.handle(
+      LinkMessage.request(LinkRequest(id: "r", route: .turn, mime: "audio/mp4", uploadParts: 1, speak: false, answers: "turn_9")).dictionary)
+    let recorded = try #require(gateway.requests.last)
+    #expect(recorded.url.query == "speak=0&answers=turn_9")
   }
 
   @Test func sendsARecordingOnceAllItsPartsAreHere() throws {
@@ -166,18 +210,61 @@ final class FakeOutbox: RelayEngine.Outbox {
     #expect(audio == mp3)
   }
 
-  @Test func neverRunsTheSameRequestTwice() {
+  @Test func neverRunsTheSameRequestTwiceWhileItHasTheAnswer() {
     let relay = engine()
-    let request = LinkMessage.request(LinkRequest(id: "t", route: .turn, text: "Start a thread", speak: true)).dictionary
-    #expect(LinkAck(relay.handle(request)) == .accepted)
-    #expect(LinkAck(relay.handle(request)) == .accepted)
+    #expect(LinkAck(relay.handle(turn("t"))) == .accepted)
+    #expect(LinkAck(relay.handle(turn("t"))) == .accepted)
     #expect(gateway.requests.count == 1)
     gateway.answer(200, ["turnId": "x"])
     #expect(outbox.sent.count == 1)
     // Asked again after it was answered: the answer is sent again, the turn is not run again.
-    #expect(LinkAck(relay.handle(request)) == .accepted)
+    #expect(LinkAck(relay.handle(turn("t"))) == .accepted)
     #expect(gateway.requests.count == 1)
     #expect(outbox.sent.count == 2)
+  }
+
+  /// iOS ended the app between the turn and the watch asking again: the new app has no answer and
+  /// does not run the turn a second time, whether it had finished or not.
+  @Test func neverRunsATurnTwiceAfterTheAppWasEnded() {
+    let first = engine()
+    _ = first.handle(turn("done"))
+    gateway.answer(200, ["turnId": "x"])
+    _ = first.handle(turn("running"))
+    #expect(gateway.requests.count == 2)
+    let restarted = engine()
+    #expect(LinkAck(restarted.handle(turn("done"))) == .refused(.lost))
+    #expect(LinkAck(restarted.handle(turn("running"))) == .refused(.lost))
+    #expect(poll(restarted, "done") == .pending(.lost))
+    #expect(gateway.requests.count == 2)
+    // A request the old app never got is run as usual.
+    #expect(LinkAck(restarted.handle(turn("new"))) == .accepted)
+    #expect(gateway.requests.count == 3)
+  }
+
+  /// Answers are kept 10 minutes; the turn's id is kept for a day, so the request is not run again.
+  @Test func neverRunsATurnTwiceAfterItsAnswerWasForgotten() {
+    var now = Date(timeIntervalSince1970: 0)
+    let relay = engine(now: { now })
+    _ = relay.handle(turn("t"))
+    gateway.answer(200, ["turnId": "x"])
+    now = now.addingTimeInterval(RelayEngine.keepFor + 1)
+    #expect(poll(relay, "t") == .pending(.lost))
+    #expect(LinkAck(relay.handle(turn("t"))) == .refused(.lost))
+    #expect(gateway.requests.count == 1)
+  }
+
+  @Test func theLedgerKeepsATurnForADayOnDisk() throws {
+    var now = Date(timeIntervalSince1970: 0)
+    TurnLedger(file: ledgerFile, now: { now }).add("t")
+    let reread = TurnLedger(file: ledgerFile, now: { now })
+    #expect(reread.contains("t"))
+    #expect(!reread.contains("other"))
+    now = now.addingTimeInterval(TurnLedger.keepFor + 1)
+    #expect(!TurnLedger(file: ledgerFile, now: { now }).contains("t"))
+    // A ledger that cannot be read (before the first unlock) refuses rather than runs a turn twice.
+    let unreadable = ledgerFile.deletingLastPathComponent().appending(path: "locked.json")
+    try FileManager.default.createDirectory(at: unreadable, withIntermediateDirectories: true)
+    #expect(TurnLedger(file: unreadable).contains("anything"))
   }
 
   @Test func queuesTheAnswerForAWatchThatIsNotRunning() throws {
@@ -209,30 +296,46 @@ final class FakeOutbox: RelayEngine.Outbox {
 
   @Test func pollsSayWhereTheAnswerIs() {
     let relay = engine()
-    #expect(LinkAck(relay.handle(LinkMessage.poll(id: "t").dictionary)) == .pending(.unknown))
+    #expect(poll(relay, "t") == .pending(.unknown))
     _ = relay.handle(LinkMessage.request(LinkRequest(id: "t", route: .state)).dictionary)
-    #expect(LinkAck(relay.handle(LinkMessage.poll(id: "t").dictionary)) == .pending(.working))
+    #expect(poll(relay, "t") == .pending(.working))
+    outbox.holding = true
     gateway.answer(200, [:] as [String: Any])
-    #expect(outbox.sent.count == 1)
-    #expect(LinkAck(relay.handle(LinkMessage.poll(id: "t").dictionary)) == .pending(.sent))
+    #expect(outbox.sent.count == 1, "on its way, not acknowledged yet")
+    #expect(poll(relay, "t") == .pending(.sent))
+    #expect(outbox.sent.count == 1, "a poll meanwhile does not send it again")
+    outbox.release()
+    // Asked after it was delivered: sent again, for a watch that lost it.
+    #expect(poll(relay, "t") == .pending(.sent))
     #expect(outbox.sent.count == 2)
+  }
+
+  /// The watch asks after a voice every 4 seconds while its parts travel: each poll used to send
+  /// the result and every part again from the first, alongside the delivery under way.
+  @Test func aPollWhileTheVoiceTravelsDoesNotSendItAgain() {
+    let relay = engine()
+    _ = relay.handle(turn("t", "What's running?"))
+    outbox.holding = true
+    let mp3 = Data((0..<128_000).map { UInt8($0 % 256) })
+    gateway.answer(200, ["turnId": "x", "audio": ["mime": "audio/mpeg", "base64": mp3.base64EncodedString()]])
+    for _ in 0..<3 { #expect(poll(relay, "t") == .pending(.sent)) }
+    outbox.release()
+    #expect(outbox.sent.count == 1 + 4, "the result and four parts, once")
   }
 
   @Test func forgetsAnswersAfterTenMinutes() {
     var now = Date(timeIntervalSince1970: 0)
-    let relay = RelayEngine(
-      gateway: gateway, outbox: outbox, pairing: { RelayEngine.Pairing(baseUrl: "https://h", token: "t") },
-      now: { now })
-    _ = relay.handle(LinkMessage.request(LinkRequest(id: "t", route: .state)).dictionary)
+    let relay = engine(now: { now })
+    _ = relay.handle(LinkMessage.request(LinkRequest(id: "s", route: .state)).dictionary)
     gateway.answer(200, [:] as [String: Any])
     now = now.addingTimeInterval(RelayEngine.keepFor + 1)
-    #expect(LinkAck(relay.handle(LinkMessage.poll(id: "t").dictionary)) == .pending(.unknown))
+    #expect(poll(relay, "s") == .pending(.unknown))
   }
 
-  @Test func reportsAGatewayItCannotReach() throws {
+  @Test(arguments: [false, true]) func reportsAGatewayItCannotReach(neverSent: Bool) throws {
     let relay = engine()
     _ = relay.handle(LinkMessage.request(LinkRequest(id: "s", route: .state)).dictionary)
-    gateway.fail("The Internet connection appears to be offline.")
+    gateway.fail("The Internet connection appears to be offline.", neverSent: neverSent)
     guard case .result(let result) = try #require(outbox.sent.first) else {
       Issue.record("expected a result")
       return
@@ -240,7 +343,15 @@ final class FakeOutbox: RelayEngine.Outbox {
     #expect(result.status == 0)
     let json = try JSONSerialization.jsonObject(with: #require(result.body)) as? [String: [String: Any]]
     #expect(json?["error"]?["code"] as? String == "network")
-    #expect(json?["error"]?["neverSent"] as? Bool == false)
+    #expect(json?["error"]?["neverSent"] as? Bool == neverSent)
+  }
+
+  @Test func handsTheTokenOverOnlyInAnAnswer() {
+    #expect(
+      LinkAck(engine().handle(LinkMessage.token.dictionary))
+        == .token(LinkCredentials(pairingId: "p1", baseUrl: "https://mac.tail.ts.net:8443", token: "tok")))
+    #expect(LinkAck(engine(paired: false).handle(LinkMessage.token.dictionary)) == .refused(.unpaired))
+    #expect(gateway.requests.isEmpty)
   }
 
   @Test func holdsTheAppAwakeWhileItWorks() {

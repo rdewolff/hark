@@ -1,5 +1,17 @@
 import Foundation
 
+/// The address and token the watch reaches the gateway with by itself: the iPhone's pairing, its
+/// token asked for by message (see `WatchPairing`).
+public struct LinkPairing: Equatable {
+  public var baseUrl: String
+  public var token: String
+
+  public init(baseUrl: String, token: String) {
+    self.baseUrl = baseUrl
+    self.token = token
+  }
+}
+
 /// A gateway answer as it arrived, directly or through the iPhone.
 public struct GatewayAnswer: Equatable {
   /// 0 when no answer came; `body` then holds a `network` error.
@@ -93,16 +105,23 @@ public final class GatewayClient {
     await send("DELETE", "v1/inbox", timeout: 15)
   }
 
-  /// A turn can take about 40 seconds at the gateway.
-  public func turn(text: String, speak: Bool) async -> GatewayAnswer {
-    let body = try? JSONSerialization.data(withJSONObject: ["text": text, "speak": speak])
+  /// A turn can take about 40 seconds at the gateway. `answers` is the `turnId` of the reply the
+  /// user last saw or heard (see `LinkRequest.answers`).
+  public func turn(text: String, speak: Bool, answers: String? = nil) async -> GatewayAnswer {
+    var json: [String: Any] = ["text": text, "speak": speak]
+    if let answers { json["answers"] = answers }
+    let body = try? JSONSerialization.data(withJSONObject: json)
     return await send("POST", "v1/turns", body: body, contentType: "application/json", timeout: 75)
   }
 
-  public func turn(recording: Data, mime: String, speak: Bool) async -> GatewayAnswer {
-    await send(
-      "POST", "v1/turns", query: speak ? [] : [URLQueryItem(name: "speak", value: "0")],
-      body: recording, contentType: mime, timeout: 75)
+  public func turn(recording: Data, mime: String, speak: Bool, answers: String? = nil) async
+    -> GatewayAnswer
+  {
+    var query: [URLQueryItem] = []
+    if !speak { query.append(URLQueryItem(name: "speak", value: "0")) }
+    if let answers { query.append(URLQueryItem(name: "answers", value: answers)) }
+    return await send(
+      "POST", "v1/turns", query: query, body: recording, contentType: mime, timeout: 75)
   }
 
   public func send(

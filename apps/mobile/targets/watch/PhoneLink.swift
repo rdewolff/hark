@@ -1,15 +1,15 @@
 import Foundation
 import WatchConnectivity
 
-/// WatchConnectivity on the watch: requests to Hark on the iPhone, its answers back, and the
-/// pairing it hands over by application context.
+/// WatchConnectivity on the watch: requests to Hark on the iPhone, its answers back, and its
+/// application context: whether it is paired, the gateway's address and the pairing's id.
 ///
-/// The watch keeps the pairing nowhere else. WatchConnectivity stores the last context it received
-/// inside this app's container, and the iPhone replaces it with an empty one when it is unpaired.
+/// WatchConnectivity stores the last context received in a plain file in this app's container, so
+/// the context never holds the token: the watch asks for that by message (`WatchPairing`).
 @MainActor
 final class PhoneLink: NSObject, PhoneChannel {
-  /// The pairing from the latest context: `.some(nil)` once the iPhone said it is not paired.
-  var onPairing: ((LinkPairing?) -> Void)?
+  /// The latest context: the stored one at activation, then each new one.
+  var onContext: ((LinkContext) -> Void)?
   var onMessage: ((LinkMessage) -> Void)?
   var onAudioFile: ((String, Data, String) -> Void)?
 
@@ -40,7 +40,7 @@ final class PhoneLink: NSObject, PhoneChannel {
     }
   }
 
-  /// Activation done, so the last context, with the pairing, has been read.
+  /// Activation done, so the last context has been read.
   func ready() async {
     await activation()
   }
@@ -66,8 +66,8 @@ final class PhoneLink: NSObject, PhoneChannel {
 
   private func didActivate(context: [String: Any]) {
     activated = true
-    // The pairing first: what waited for activation needs it.
-    if let pairing = LinkPairing.from(context: context) { onPairing?(pairing) }
+    // The context first: what waited for activation needs the pairing.
+    if let context = LinkContext(context) { onContext?(context) }
     release()
   }
 }
@@ -82,7 +82,7 @@ extension PhoneLink: WCSessionDelegate {
 
   nonisolated func session(_ session: WCSession, didReceiveApplicationContext context: [String: Any]) {
     Task { @MainActor in
-      if let pairing = LinkPairing.from(context: context) { self.onPairing?(pairing) }
+      if let context = LinkContext(context) { self.onContext?(context) }
     }
   }
 

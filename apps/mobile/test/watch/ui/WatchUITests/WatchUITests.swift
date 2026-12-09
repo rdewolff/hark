@@ -27,6 +27,7 @@ final class WatchUITests: XCTestCase {
     XCTAssertTrue((turn["userAgent"] as? String ?? "").hasPrefix("HarkWatch/"), "sent by the watch")
     XCTAssertEqual(turn["contentType"] as? String, "application/json")
     try stopAndReplay()
+    try expectTheNextMessageToAnswerTheReply()
   }
 
   func test02RecordedMessageDirect() throws {
@@ -51,6 +52,7 @@ final class WatchUITests: XCTestCase {
     let turn = try lastTurn()
     XCTAssertTrue((turn["userAgent"] as? String ?? "").hasPrefix("HarkRelay/"), "sent by the iPhone")
     XCTAssertEqual(turn["contentType"] as? String, "application/json")
+    try expectTheNextMessageToAnswerTheReply()
   }
 
   /// 24 seconds of speech: three parts to the iPhone, and a ten-second spoken reply back in parts.
@@ -66,6 +68,25 @@ final class WatchUITests: XCTestCase {
     // The voice follows the text, then plays once.
     XCTAssertTrue(app.buttons["Stop the spoken reply"].waitForExistence(timeout: 20), "the voice arrived")
     try stopAndReplay()
+  }
+
+  /// The gateway confirms an action it asked about only in a turn that names the turn that asked:
+  /// the next message names the reply on the screen.
+  private func expectTheNextMessageToAnswerTheReply() throws {
+    let shown = try XCTUnwrap(lastTurn()["turnId"] as? String, "the reply's turn")
+    XCTAssertNil(try lastTurn()["answers"] as? String, "the first message answers nothing")
+    typeMessage("Yes, go ahead")
+    var turns: [[String: Any]] = []
+    for _ in 0..<60 {
+      turns = try stubLog().filter { $0["path"] as? String == "/v1/turns" }
+      if turns.count > 1 { break }
+      usleep(500_000)
+    }
+    XCTAssertEqual(turns.count, 2, "the second message reached the gateway")
+    XCTAssertEqual(turns.last?["answers"] as? String, shown)
+    // Its reply arrives before the next test relaunches the app: one that came later would be
+    // shown there, as the answer to the last message sent.
+    XCTAssertTrue(element(containing: "You said: Yes, go ahead").waitForExistence(timeout: 60), "the second reply")
   }
 
   /// The voice is playing: Stop stops it, Replay says it again.
@@ -183,6 +204,23 @@ final class WatchUITests: XCTestCase {
     save("phone-unreachable")
   }
 
+  /// Run with the iPhone simulator shut down and the gateway open to the watch: after a relaunch,
+  /// with no iPhone to ask, the token the watch kept in its Keychain still reaches the gateway.
+  func test18KeptTokenWithThePhoneOff() throws {
+    try stub(reset: [:])
+    launch()
+    XCTAssertTrue(app.buttons["Talk to Hark"].waitForExistence(timeout: 30))
+    var direct = false
+    for _ in 0..<40 {
+      direct = try stubLog().contains {
+        $0["path"] as? String == "/v1/state" && ($0["userAgent"] as? String ?? "").hasPrefix("HarkWatch/")
+      }
+      if direct { break }
+      usleep(500_000)
+    }
+    XCTAssertTrue(direct, "the state read directly")
+  }
+
   // MARK: The live call (experimental)
 
   /// The stub plays its script: the session starts, the user asks, a tool runs, the voice answers
@@ -219,6 +257,36 @@ final class WatchUITests: XCTestCase {
     XCTAssertTrue(app.buttons["Start a call"].waitForExistence(timeout: 20), "the call ended")
     let ended = try XCTUnwrap(try control("GET", "__stub/calls") as? [[String: Any]]).last ?? [:]
     XCTAssertEqual(ended["closed"] as? Bool, true)
+  }
+
+  /// Ended while the gateway is still creating the call: it is ended there as soon as it exists,
+  /// and neither the stream nor the microphone opens.
+  func test17HangUpWhileConnecting() throws {
+    try stub(reset: ["callDelayMs": 3_000])
+    launch()
+    let threads = app.buttons["Threads"]
+    XCTAssertTrue(threads.waitForExistence(timeout: 20))
+    threads.tap()
+    XCTAssertTrue(app.staticTexts["While you were away"].waitForExistence(timeout: 10))
+    let live = app.buttons["Live call"]
+    reveal(live)
+    live.tap()
+    let start = app.buttons["Start a call"]
+    XCTAssertTrue(start.waitForExistence(timeout: 10))
+    start.tap()
+    XCTAssertTrue(element(containing: "Connecting").waitForExistence(timeout: 5))
+    save("call-connecting")
+    app.buttons["End the call"].tap()
+    XCTAssertTrue(start.waitForExistence(timeout: 20), "back to the start")
+    var call: [String: Any] = [:]
+    for _ in 0..<20 {
+      call = try XCTUnwrap(try control("GET", "__stub/calls") as? [[String: Any]]).last ?? [:]
+      if call["closed"] as? Bool == true { break }
+      sleep(1)
+    }
+    XCTAssertEqual(call["closed"] as? Bool, true, "ended at the gateway")
+    XCTAssertEqual(call["attaches"] as? Int, 0, "no stream")
+    XCTAssertEqual(call["bytes"] as? Int, 0, "no microphone")
   }
 
   /// Through the iPhone there is no call to offer.

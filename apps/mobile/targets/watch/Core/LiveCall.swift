@@ -40,6 +40,9 @@ public final class LiveCall: NSObject {
   public var silenceTimeout: TimeInterval = 15
   /// How long a hang-up waits for the gateway's closing frames.
   public var closeTimeout: TimeInterval = 15
+  /// The one reconnect waits this long: a network that changes (Wi-Fi to cellular, a moment out
+  /// of range) is not back at once, and a reconnect that fails too ends the call.
+  public var reconnectDelay: TimeInterval = 1.5
 
   /// About two seconds of microphone may wait for the network; older audio is dropped first.
   static let maxBacklog = 64_000
@@ -60,8 +63,11 @@ public final class LiveCall: NSObject {
   private var reconnecting = false
   private var watchdog: CallTimer?
   private var closer: CallTimer?
+  private var reconnect: CallTimer?
   private var ending = false
   private var ended = false
+  /// Hung up before the gateway had created the call: `start` ends it as soon as it exists.
+  private var hungUpEarly = false
   private var seq = 0
   private var backlog: [Data] = []
   private var inFlight = 0
@@ -73,14 +79,21 @@ public final class LiveCall: NSObject {
   }
 
   /// Creates the call (the gateway answers once OpenAI has confirmed the session), opens the
-  /// stream, then the microphone.
+  /// stream, then the microphone. A hang-up meanwhile ends the call as soon as it exists, and
+  /// nothing is opened.
   public func start() async throws {
     let body = try JSONSerialization.data(withJSONObject: [
       "transport": "relay", "audio": ["format": "pcm16", "rate": 16_000],
     ])
-    let created = try await client.send(
-      "POST", "v1/calls", body: body, contentType: "application/json", timeout: 30
-    ).decode(CallCreated.self)
+    let answer = await client.send(
+      "POST", "v1/calls", body: body, contentType: "application/json", timeout: 30)
+    if hungUpEarly {
+      let created = try? answer.decode(CallCreated.self)
+      finish(.closed(reason: "hung_up"))
+      if let created { _ = await client.send("DELETE", "v1/calls/\(created.callId)", timeout: 10) }
+      return
+    }
+    let created = try answer.decode(CallCreated.self)
     callId = created.callId
     machine = CallStateMachine(clock: clock) { [weak self] in self?.onEvent?($0) }
     openStream()
@@ -113,9 +126,14 @@ public final class LiveCall: NSObject {
   public var holdingMicrophone: Bool { !audio.echoCancelled && audio.isPlaying }
 
   /// `DELETE /v1/calls/:id`, then waits for the closing frames (`session.closed`, then the hub's
-  /// `call` closed) on the stream.
+  /// `call` closed) on the stream. Before the gateway has answered `start`, the call is ended as
+  /// soon as it exists.
   public func hangUp() async {
-    guard let callId, !ended, !ending else { return }
+    guard !ended, !ending else { return }
+    guard let callId else {
+      hungUpEarly = true
+      return
+    }
     ending = true
     audio.stop()
     backlog = []
@@ -153,16 +171,27 @@ public final class LiveCall: NSObject {
     }
   }
 
-  /// One reconnect; a stream that is lost again before it brought anything ends the call.
+  /// One reconnect, after `reconnectDelay`; a stream that is lost again before it brought
+  /// anything ends the call.
   private func lost() {
-    guard !ended else { return }
+    guard !ended, reconnect == nil else { return }
     if ending {
       finish(.closed(reason: "hung_up"))
     } else if reconnecting {
       Task { await self.giveUp() }
     } else {
       reconnecting = true
-      openStream()
+      // The silence is counted again from the reconnect.
+      lastFrameAt = clock.now + reconnectDelay
+      reconnect = clock.after(reconnectDelay) { [weak self] in
+        guard let self, !self.ended else { return }
+        self.reconnect = nil
+        if self.ending {
+          self.finish(.closed(reason: "hung_up"))
+        } else {
+          self.openStream()
+        }
+      }
     }
   }
 
@@ -248,6 +277,7 @@ public final class LiveCall: NSObject {
     ended = true
     watchdog?.cancel()
     closer?.cancel()
+    reconnect?.cancel()
     streamTask?.cancel()
     stream?.invalidateAndCancel()
     audio.stop()

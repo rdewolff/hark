@@ -10,6 +10,10 @@ import Foundation
 // its own. A watch that is no longer reachable gets the answer queued instead, and reads it the
 // next time it runs. WatchConnectivity refuses a message much over 64 KB, so anything bigger (a
 // long recording, the spoken reply, a long thread list) travels in parts.
+//
+// The pairing's token travels only in the answer to a `token` message, which nothing stores: the
+// application context, which WatchConnectivity writes to a plain file on both devices, says only
+// whether the iPhone is paired, the gateway's address and an id that changes with the pairing.
 
 public enum WatchLink {
   /// A message of another version is refused rather than misread: during an update the iPhone app
@@ -69,10 +73,13 @@ public struct LinkRequest: Equatable {
   public var uploadParts: Int
   /// Turns only: the gateway also speaks the reply.
   public var speak: Bool
+  /// Turns only: the `turnId` of the reply the user last saw or heard, which this turn answers
+  /// (the gateway confirms an action it asked about only in a turn that names that turn).
+  public var answers: String?
 
   public init(
     id: String, route: LinkRoute, text: String? = nil, mime: String? = nil, uploadParts: Int = 0,
-    speak: Bool = false
+    speak: Bool = false, answers: String? = nil
   ) {
     self.id = id
     self.route = route
@@ -80,6 +87,7 @@ public struct LinkRequest: Equatable {
     self.mime = mime
     self.uploadParts = uploadParts
     self.speak = speak
+    self.answers = answers
   }
 }
 
@@ -125,9 +133,11 @@ public enum LinkMessage: Equatable {
   case result(LinkResult)
   /// iPhone → watch: one part of an answer.
   case part(id: String, kind: PartKind, index: Int, data: Data)
+  /// Watch → iPhone: the pairing's token, for the requests the watch sends the gateway itself.
+  case token
 
   private enum Op: String {
-    case request, upload, poll, result, part
+    case request, upload, poll, result, part, token
   }
 
   public var dictionary: [String: Any] {
@@ -141,6 +151,7 @@ public enum LinkMessage: Equatable {
       out["uploadParts"] = request.uploadParts
       if let text = request.text { out["text"] = text }
       if let mime = request.mime { out["mime"] = mime }
+      if let answers = request.answers { out["answers"] = answers }
     case .upload(let id, let index, let data):
       out["op"] = Op.upload.rawValue
       out["id"] = id
@@ -163,6 +174,8 @@ public enum LinkMessage: Equatable {
       out["kind"] = kind.rawValue
       out["index"] = index
       out["data"] = data
+    case .token:
+      out["op"] = Op.token.rawValue
     }
     return out
   }
@@ -170,28 +183,30 @@ public enum LinkMessage: Equatable {
   /// Nil for anything that is not a well-formed message of this version.
   public init?(_ dictionary: [String: Any]) {
     guard LinkMessage.isCurrent(dictionary),
-      let op = (dictionary["op"] as? String).flatMap(Op.init(rawValue:)),
-      let id = dictionary["id"] as? String, !id.isEmpty
+      let op = (dictionary["op"] as? String).flatMap(Op.init(rawValue:))
     else { return nil }
+    // Every message but `token` is about one request.
+    let id = (dictionary["id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
     switch op {
     case .request:
-      guard let route = (dictionary["route"] as? String).flatMap(LinkRoute.init(rawValue:)),
+      guard let id, let route = (dictionary["route"] as? String).flatMap(LinkRoute.init(rawValue:)),
         let parts = dictionary["uploadParts"] as? Int, parts >= 0
       else { return nil }
       self = .request(
         LinkRequest(
           id: id, route: route, text: dictionary["text"] as? String,
           mime: dictionary["mime"] as? String, uploadParts: parts,
-          speak: dictionary["speak"] as? Bool ?? false))
+          speak: dictionary["speak"] as? Bool ?? false, answers: dictionary["answers"] as? String))
     case .upload:
-      guard let index = dictionary["index"] as? Int, index >= 0,
+      guard let id, let index = dictionary["index"] as? Int, index >= 0,
         let data = dictionary["data"] as? Data
       else { return nil }
       self = .upload(id: id, index: index, data: data)
     case .poll:
+      guard let id else { return nil }
       self = .poll(id: id)
     case .result:
-      guard let status = dictionary["status"] as? Int,
+      guard let id, let status = dictionary["status"] as? Int,
         let bodyParts = dictionary["bodyParts"] as? Int, bodyParts >= 0,
         let audioParts = dictionary["audioParts"] as? Int, audioParts >= 0
       else { return nil }
@@ -200,11 +215,13 @@ public enum LinkMessage: Equatable {
           id: id, status: status, body: dictionary["body"] as? Data, bodyParts: bodyParts,
           audioParts: audioParts, audioMime: dictionary["audioMime"] as? String))
     case .part:
-      guard let kind = (dictionary["kind"] as? String).flatMap(PartKind.init(rawValue:)),
+      guard let id, let kind = (dictionary["kind"] as? String).flatMap(PartKind.init(rawValue:)),
         let index = dictionary["index"] as? Int, index >= 0,
         let data = dictionary["data"] as? Data
       else { return nil }
       self = .part(id: id, kind: kind, index: index, data: data)
+    case .token:
+      self = .token
     }
   }
 
@@ -226,6 +243,8 @@ public enum LinkAck: Equatable {
   case refused(LinkRefusal)
   /// The answer to `poll`.
   case pending(LinkPollState)
+  /// The answer to `token`.
+  case token(LinkCredentials)
 
   public var dictionary: [String: Any] {
     switch self {
@@ -233,6 +252,11 @@ public enum LinkAck: Equatable {
     case .refused(let why): return ["v": WatchLink.version, "ack": "refused", "why": why.rawValue]
     case .pending(let state):
       return ["v": WatchLink.version, "ack": "pending", "state": state.rawValue]
+    case .token(let credentials):
+      return [
+        "v": WatchLink.version, "ack": "token", "pairingId": credentials.pairingId,
+        "baseUrl": credentials.baseUrl, "token": credentials.token,
+      ]
     }
   }
 
@@ -249,6 +273,12 @@ public enum LinkAck: Equatable {
       guard let state = (dictionary["state"] as? String).flatMap(LinkPollState.init(rawValue:))
       else { return nil }
       self = .pending(state)
+    case "token":
+      guard let pairingId = dictionary["pairingId"] as? String, !pairingId.isEmpty,
+        let baseUrl = dictionary["baseUrl"] as? String, !baseUrl.isEmpty,
+        let token = dictionary["token"] as? String, !token.isEmpty
+      else { return nil }
+      self = .token(LinkCredentials(pairingId: pairingId, baseUrl: baseUrl, token: token))
     default: return nil
     }
   }
@@ -263,44 +293,65 @@ public enum LinkRefusal: String, Equatable {
   case version
   /// Not a message the iPhone understands.
   case malformed
+  /// A turn the iPhone started under this id once, whose answer it no longer has: it may have run,
+  /// so it is not run again.
+  case lost
 }
 
 public enum LinkPollState: String, Equatable {
   /// The gateway has not answered yet.
   case working
-  /// The answer was sent; the iPhone sends it again now.
+  /// The answer is on its way: being sent, or sent already and sent again now.
   case sent
-  /// The iPhone does not know this request (its app was restarted in between).
+  /// The iPhone does not know this request: it never arrived.
   case unknown
+  /// The iPhone started this turn and no longer has its answer (it was kept 10 minutes, and only
+  /// while the app ran).
+  case lost
 }
 
-/// The pairing the iPhone hands the watch by application context, so the watch can reach the
-/// gateway by itself when its network allows. An empty context takes it back.
-public struct LinkPairing: Equatable {
+/// What the iPhone's application context says of its pairing. WatchConnectivity writes the context
+/// to a plain file on both devices, so it never holds the token: the watch asks for that with a
+/// `token` message and keeps it in its Keychain.
+public enum LinkContext: Equatable {
+  case unpaired
+  /// `pairingId` is random and changes whenever the pairing does; the watch's copy of the token
+  /// goes with the id it was given under.
+  case paired(baseUrl: String, pairingId: String)
+
+  public var dictionary: [String: Any] {
+    switch self {
+    case .unpaired: return ["v": WatchLink.version, "paired": false]
+    case .paired(let baseUrl, let pairingId):
+      return ["v": WatchLink.version, "paired": true, "baseUrl": baseUrl, "pairingId": pairingId]
+    }
+  }
+
+  /// Nil for no context yet, or one this build cannot read.
+  public init?(_ context: [String: Any]) {
+    guard (context["v"] as? Int) == WatchLink.version, let paired = context["paired"] as? Bool
+    else { return nil }
+    guard paired else {
+      self = .unpaired
+      return
+    }
+    guard let baseUrl = context["baseUrl"] as? String, !baseUrl.isEmpty,
+      let pairingId = context["pairingId"] as? String, !pairingId.isEmpty
+    else { return nil }
+    self = .paired(baseUrl: baseUrl, pairingId: pairingId)
+  }
+}
+
+/// The iPhone's pairing, as the watch asks for it to reach the gateway itself.
+public struct LinkCredentials: Equatable {
+  public var pairingId: String
   public var baseUrl: String
   public var token: String
 
-  public init(baseUrl: String, token: String) {
+  public init(pairingId: String, baseUrl: String, token: String) {
+    self.pairingId = pairingId
     self.baseUrl = baseUrl
     self.token = token
-  }
-
-  public static func context(_ pairing: LinkPairing?) -> [String: Any] {
-    var out: [String: Any] = ["v": WatchLink.version]
-    if let pairing {
-      out["pairing"] = ["baseUrl": pairing.baseUrl, "token": pairing.token]
-    }
-    return out
-  }
-
-  /// `.some(nil)` is a context that says "not paired"; nil is a context this build cannot read.
-  public static func from(context: [String: Any]) -> LinkPairing?? {
-    guard (context["v"] as? Int) == WatchLink.version else { return nil }
-    guard let pairing = context["pairing"] as? [String: Any] else { return .some(nil) }
-    guard let baseUrl = pairing["baseUrl"] as? String, let token = pairing["token"] as? String,
-      !baseUrl.isEmpty, !token.isEmpty
-    else { return .some(nil) }
-    return .some(LinkPairing(baseUrl: baseUrl, token: token))
   }
 }
 

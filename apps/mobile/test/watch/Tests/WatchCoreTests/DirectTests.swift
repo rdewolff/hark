@@ -77,8 +77,58 @@ final class NoPhone: PhoneChannel {
       Issue.record("expected a failure")
     } catch let problem as Problem {
       #expect(problem.text(.cli) == "The gateway's T3 Code sign-in expired. Run `hark login` on the host.")
-      #expect(!problem.canRetry)
+      #expect(problem.retry == .none)
     }
+  }
+
+  /// The gateway confirms an action it asked about only in a turn that names the turn that asked.
+  @Test func saysWhichReplyAMessageAnswers() async throws {
+    try await stub.scenario(["turnDelayMs": 0])
+    let asked = try await service.turn(.text("Stop the migration")).response.turnId
+    _ = try await service.turn(.text("Yes"), answers: asked)
+    _ = try await service.turn(.recording(Data(repeating: 1, count: 2_000), mime: "audio/mp4"), answers: asked)
+    let turns = try await stub.log().filter { $0["path"] as? String == "/v1/turns" }
+    #expect(turns.first?["turnId"] as? String == asked)
+    #expect(turns.map { $0["answers"] as? String } == [nil, asked, asked])
+    #expect(turns.last?["query"] as? String == "?answers=\(asked)")
+  }
+
+  /// A direct turn whose connection dropped once the gateway had it: it may have run, so it is
+  /// not sent again through the iPhone and not offered again, and the iPhone carries the next
+  /// requests until the route is checked again.
+  @Test func aDirectTurnWithNoAnswerIsNotSentTwice() async throws {
+    try await stub.scenario(["dropTurn": true])
+    do {
+      _ = try await service.turn(.text("Start a thread"))
+      Issue.record("expected a failure")
+    } catch let problem as Problem {
+      guard case .gateway(let error) = problem else {
+        Issue.record("expected a network failure, got \(problem)")
+        return
+      }
+      #expect(error.code == "network" && !error.neverSent)
+      #expect(problem.retry == .none)
+    }
+    #expect(phone.sent.isEmpty)
+    #expect(service.chooser.known(for: service.pairing) == .phone)
+    let turns = try await stub.log().filter { $0["path"] as? String == "/v1/turns" }
+    #expect(turns.count == 1 && turns.first?["dropped"] as? Bool == true)
+  }
+
+  /// "Try again" after the iPhone could not be reached: the request may be on the iPhone, which
+  /// alone can tell, so it goes there even though the gateway answers the watch.
+  @Test func aResendGoesThroughTheIPhoneOnly() async throws {
+    _ = try await service.state()
+    #expect(service.chooser.known(for: service.pairing) == .direct)
+    await #expect(throws: Problem.phoneUnreachable) {
+      try await service.turn(.text("Start a thread"), id: "t1", phoneOnly: true)
+    }
+    guard case .request(let request)? = phone.sent.first else {
+      Issue.record("expected the request to go to the iPhone")
+      return
+    }
+    #expect(request.id == "t1" && phone.sent.count == 1)
+    #expect(try await stub.log().allSatisfy { $0["path"] as? String != "/v1/turns" })
   }
 
   @Test func aRevokedTokenIsUnauthorized() async throws {

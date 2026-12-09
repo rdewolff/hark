@@ -50,17 +50,23 @@ public struct RelayFrameParser {
     var offset = buffer.startIndex
     while buffer.endIndex - offset >= 5 {
       let type = buffer[offset]
-      let length =
-        Int(buffer[offset + 1]) << 24 | Int(buffer[offset + 2]) << 16 | Int(buffer[offset + 3]) << 8
-        | Int(buffer[offset + 4])
-      guard length <= RelayFrameParser.maxPayload else { throw Malformed() }
-      guard buffer.endIndex - offset - 5 >= length else { break }
+      let length = RelayFrameParser.length(buffer[(offset + 1)..<(offset + 5)])
+      // Compared before it becomes an Int: on a 32-bit watch (arm64_32) a length with the top bit
+      // set would turn negative, pass this check and crash the app.
+      guard length <= UInt32(RelayFrameParser.maxPayload) else { throw Malformed() }
+      let size = Int(length)
+      guard buffer.endIndex - offset - 5 >= size else { break }
       let start = offset + 5
-      frames.append(RelayFrame(type: type, payload: Data(buffer[start..<start + length])))
-      offset = start + length
+      frames.append(RelayFrame(type: type, payload: Data(buffer[start..<start + size])))
+      offset = start + size
     }
     buffer = Data(buffer[offset...])
     return frames
+  }
+
+  /// The payload length: four bytes, unsigned, big-endian.
+  static func length(_ bytes: Data) -> UInt32 {
+    bytes.reduce(0) { $0 << 8 | UInt32($1) }
   }
 
   /// Encodes a frame, for tests and the stub.

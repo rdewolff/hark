@@ -18,11 +18,11 @@ public class HarkWatchModule: Module {
     Name("HarkWatch")
 
     Function("setPairing") { (baseUrl: String, token: String) in
-      WatchRelay.shared.setPairing(RelayEngine.Pairing(baseUrl: baseUrl, token: token))
+      WatchRelay.shared.setPairing(baseUrl: baseUrl, token: token)
     }
 
     Function("clearPairing") {
-      WatchRelay.shared.setPairing(nil)
+      WatchRelay.shared.clearPairing()
     }
   }
 }

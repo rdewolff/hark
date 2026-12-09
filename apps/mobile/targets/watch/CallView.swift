@@ -36,6 +36,7 @@ final class CallModel {
 
   func start(pairing: LinkPairing, audience: Audience) async {
     guard stage == .idle, let client = GatewayClient(pairing: pairing) else { return }
+    stage = .starting
     message = nil
     caption = ""
     captionRole = nil
@@ -47,6 +48,8 @@ final class CallModel {
     case .denied: granted = false
     default: granted = await AVAudioApplication.requestRecordPermission()
     }
+    // Hung up while the microphone was asked for.
+    guard stage == .starting else { return }
     #if targetEnvironment(simulator)
       let audio: CallAudio = SilentCallAudio.wanted ? SilentCallAudio() : CallAudioEngine()
       let allowed = granted || SilentCallAudio.wanted
@@ -56,6 +59,7 @@ final class CallModel {
     #endif
     guard allowed else {
       message = Problem.microphoneDenied.text(audience)
+      stage = .idle
       return
     }
     let call = LiveCall(client: client, audio: audio)
@@ -84,10 +88,10 @@ final class CallModel {
       WKInterfaceDevice.current().play(.stop)
     }
     self.call = call
-    stage = .starting
     do {
       try await call.start()
-      guard self.call === call else { return }
+      // Hung up while it connected: the call ended without going live.
+      guard self.call === call, stage == .starting else { return }
       stage = .live
       WKInterfaceDevice.current().play(.start)
       poll = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
@@ -110,8 +114,14 @@ final class CallModel {
     holding = false
   }
 
+  /// Ends the call, also while it connects: the gateway's call is ended as soon as it exists.
   func hangUp() async {
-    guard let call, stage == .live || stage == .starting else { return }
+    guard stage == .live || stage == .starting else { return }
+    guard let call else {
+      // Still asking for the microphone: nothing was created.
+      stage = .idle
+      return
+    }
     stage = .ending
     await call.hangUp()
   }
@@ -137,11 +147,10 @@ struct CallView: View {
         case .idle:
           idle
         case .starting:
-          ProgressView()
-          Text(Labels.phase(.connecting))
-            .foregroundStyle(Palette.muted)
+          connecting
         case .live, .ending:
-          live
+          // Ending a call that never went live still shows it connecting.
+          if call.phase == .connecting { connecting } else { live }
         }
       }
       .frame(maxWidth: .infinity)
@@ -161,6 +170,9 @@ struct CallView: View {
     }
     Button {
       guard let pairing = app.pairing else { return }
+      // A reply still being said would deactivate the shared audio session when it ends, and
+      // with it the call's sound.
+      app.stopPlayback()
       Task { await call.start(pairing: pairing, audience: app.audience) }
     } label: {
       Label("Start a call", systemImage: "phone.fill")
@@ -172,6 +184,24 @@ struct CallView: View {
       .font(.footnote)
       .foregroundStyle(Palette.muted)
       .multilineTextAlignment(.center)
+  }
+
+  @ViewBuilder private var connecting: some View {
+    ProgressView()
+    Text(Labels.phase(.connecting))
+      .foregroundStyle(Palette.muted)
+    endButton
+  }
+
+  private var endButton: some View {
+    Button(role: .destructive) {
+      Task { await call.hangUp() }
+    } label: {
+      Image(systemName: "phone.down.fill")
+    }
+    .tint(Palette.danger)
+    .disabled(call.stage == .ending)
+    .accessibilityLabel("End the call")
   }
 
   @ViewBuilder private var live: some View {
@@ -198,14 +228,7 @@ struct CallView: View {
         Image(systemName: call.muted ? "mic.slash.fill" : "mic.fill")
       }
       .accessibilityLabel(call.muted ? "Unmute" : "Mute")
-      Button(role: .destructive) {
-        Task { await call.hangUp() }
-      } label: {
-        Image(systemName: "phone.down.fill")
-      }
-      .tint(Palette.danger)
-      .disabled(call.stage == .ending)
-      .accessibilityLabel("End the call")
+      endButton
     }
   }
 }

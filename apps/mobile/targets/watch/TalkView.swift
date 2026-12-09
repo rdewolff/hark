@@ -214,7 +214,7 @@ private struct FailureView: View {
         RichText(text: failure.problem.text(model.audience))
           .accessibilityAddTraits(.isStaticText)
         switch failure.retry {
-        case .resend:
+        case .resend, .sendAgain:
           Button("Try again") { model.retry() }
             .tint(Palette.primary)
         case .record:

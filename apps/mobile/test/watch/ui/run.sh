@@ -38,6 +38,18 @@ stub=$!
 trap 'kill $stub 2> /dev/null' EXIT
 sleep 1
 
+# App Store Connect refuses a watch app that does not declare its required-reason APIs. Its
+# manifest is the iPhone app's: React Native's pod install writes one with every pod's reasons and
+# adds it to each application target, the watch app included. The watch uses UserDefaults (CA92.1)
+# and the time since boot (35F9.1).
+if plutil -convert json -o - "$APP/Watch/HarkWatch.app/PrivacyInfo.xcprivacy" 2> /dev/null |
+  grep -q '"CA92.1"' &&
+  plutil -convert json -o - "$APP/Watch/HarkWatch.app/PrivacyInfo.xcprivacy" | grep -q '"35F9.1"'; then
+  echo "passed privacy-manifest"
+else
+  echo "FAILED privacy-manifest"
+fi
+
 xcrun simctl install "$IPHONE" "$APP"
 xcrun simctl install "$WATCH" "$APP/Watch/HarkWatch.app"
 xcrun simctl privacy "$WATCH" grant microphone dev.hark.voice.watch
@@ -66,7 +78,7 @@ phone testPair
 watch messages test01TypedMessageDirect test02RecordedMessageDirect \
   test03TypedMessageThroughPhone test04LongRecordingThroughPhone
 watch threads test05ThreadsAndMarkAsRead
-watch call test15LiveCall test16NoLiveCallThroughThePhone
+watch call test15LiveCall test17HangUpWhileConnecting test16NoLiveCallThroughThePhone
 watch problems test06NothingHeard test07SignInExpired test08NoOpenAIKey test09GatewayUnreachable
 
 xcrun simctl terminate "$IPHONE" dev.hark.voice || true
@@ -83,7 +95,7 @@ watch unpaired test12Unpaired
 phone testPair pair-again
 watch paired-again test14PairedAgain
 xcrun simctl shutdown "$IPHONE"
-watch phone-off test13PhoneUnreachable
+watch phone-off test13PhoneUnreachable test18KeptTokenWithThePhoneOff
 xcrun simctl boot "$IPHONE"
 xcrun simctl bootstatus "$IPHONE" -b > /dev/null
 

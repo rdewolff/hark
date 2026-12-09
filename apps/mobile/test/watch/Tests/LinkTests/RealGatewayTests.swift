@@ -86,7 +86,7 @@ private func recording() throws -> Data {
     let inbox = Inbox()
     let engine = RelayEngine(
       gateway: URLSessionGateway(), outbox: inbox,
-      pairing: { RelayEngine.Pairing(baseUrl: pairing.baseUrl, token: pairing.token) })
+      pairing: { RelayEngine.Pairing(baseUrl: pairing.baseUrl, token: pairing.token, pairingId: "p") })
     var assembler = WatchCore.LinkAssembler()
     func answer(_ id: String) async throws -> (status: Int, body: Data) {
       for _ in 0..<600 {
@@ -144,7 +144,7 @@ private func recording() throws -> Data {
     try await transcript("What's running right now?")
     let problem = try #require(heard, "expected no_speech")
     #expect(problem.text(.cli) == "Hark didn't catch any words. Hold your watch closer and try again.")
-    #expect(problem.canRetry)
+    #expect(problem.retry == .record)
   }
 }
 

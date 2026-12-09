@@ -166,27 +166,35 @@ public final class GatewayService {
     }.answer.check()
   }
 
-  /// Turns are always spoken: the watch plays the reply once. `onSent` runs once the request is
-  /// on its way to the gateway (the recording has reached the iPhone, or the direct request left).
-  public func turn(_ input: TurnInput, id: String? = nil, onSent: (() -> Void)? = nil) async throws
-    -> TurnReply
-  {
+  /// Turns are always spoken: the watch plays the reply once. `answers` is the `turnId` of the
+  /// reply the user last saw or heard (`ShownReply`). `phoneOnly` sends a request that may have
+  /// reached the iPhone again under its id: only the iPhone can tell it was taken, so it never
+  /// goes directly. `onSent` runs once the request is on its way to the gateway (the recording has
+  /// reached the iPhone, or the direct request left).
+  public func turn(
+    _ input: TurnInput, id: String? = nil, answers: String? = nil, phoneOnly: Bool = false,
+    onSent: (() -> Void)? = nil
+  ) async throws -> TurnReply {
     let id = id ?? makeId()
     let request: LinkRequest
     let upload: Data?
     switch input {
     case .text(let text):
-      request = LinkRequest(id: id, route: .turn, text: text, speak: true)
+      request = LinkRequest(id: id, route: .turn, text: text, speak: true, answers: answers)
       upload = nil
     case .recording(let data, let mime):
       request = LinkRequest(
-        id: id, route: .turn, mime: mime, uploadParts: WatchLink.split(data).count, speak: true)
+        id: id, route: .turn, mime: mime, uploadParts: WatchLink.split(data).count, speak: true,
+        answers: answers)
       upload = data
     }
-    let (answer, audioToFollow) = try await perform(request, upload: upload, onSent: onSent) { client in
+    let (answer, audioToFollow) = try await perform(
+      request, upload: upload, phoneOnly: phoneOnly, onSent: onSent
+    ) { client in
       switch input {
-      case .text(let text): return await client.turn(text: text, speak: true)
-      case .recording(let data, let mime): return await client.turn(recording: data, mime: mime, speak: true)
+      case .text(let text): return await client.turn(text: text, speak: true, answers: answers)
+      case .recording(let data, let mime):
+        return await client.turn(recording: data, mime: mime, speak: true, answers: answers)
       }
     }
     let response = try answer.decode(TurnResponse.self)
@@ -207,6 +215,20 @@ public final class GatewayService {
     }
     return TurnReply(
       requestId: id, response: response, audio: nil, audioMime: nil, audioToFollow: audioToFollow)
+  }
+
+  /// The iPhone's pairing with its token, for requests the watch sends the gateway itself (see
+  /// `WatchPairing`). The token travels only in this message's answer, which nothing stores.
+  public func credentials() async throws -> LinkCredentials {
+    let ack: LinkAck
+    do {
+      ack = try await ask(.token)
+    } catch is Unconfirmed {
+      throw Problem.phoneUnreachable
+    }
+    if case .token(let credentials) = ack { return credentials }
+    try check(ack)
+    throw Problem.versionMismatch
   }
 
   /// A message from the iPhone with (part of) an answer.
@@ -250,7 +272,10 @@ public final class GatewayService {
     while audioWanted.contains(id), deadline.timeIntervalSinceNow > 0 {
       await sleep(audioPoll)
       guard audioWanted.contains(id) else { return }
-      if case .pending(.unknown)? = try? await ask(.poll(id: id)) { return }
+      switch try? await ask(.poll(id: id)) {
+      case .pending(.unknown)?, .pending(.lost)?: return
+      default: continue
+      }
     }
   }
 
@@ -258,24 +283,22 @@ public final class GatewayService {
     waiting.remove(id)
   }
 
-  /// Runs a request on the route the chooser gives. A direct request that provably never reached
-  /// the gateway goes through the iPhone instead; so does a direct state or inbox request that got
-  /// no answer at all, since repeating those changes nothing. A turn that may have reached the
-  /// gateway is never sent twice.
+  /// Runs a request on the route the chooser gives. A direct request that got no answer makes the
+  /// iPhone carry the next ones until the route is checked again. If it provably never reached the
+  /// gateway it goes through the iPhone at once, and so does a state or inbox request, since
+  /// repeating those changes nothing; a turn that may have reached the gateway is never sent twice.
   private func perform(
-    _ request: LinkRequest, upload: Data?, onSent: (() -> Void)? = nil,
+    _ request: LinkRequest, upload: Data?, phoneOnly: Bool = false, onSent: (() -> Void)? = nil,
     direct: (GatewayClient) async -> GatewayAnswer
   ) async throws -> (answer: GatewayAnswer, audioToFollow: Bool) {
     let route = await chooser.route(for: pairing)
     host = chooser.lastHealth?.host ?? host
-    if route == .direct, let client {
+    if route == .direct, !phoneOnly, let client {
       onSent?()
       let answer = await direct(client)
-      if answer.status == 0 && (answer.neverSent || request.route != .turn) {
-        chooser.directFailed(for: pairing)
-      } else {
-        return (answer, false)
-      }
+      guard answer.status == 0 else { return (answer, false) }
+      chooser.directFailed(for: pairing)
+      if request.route == .turn && !answer.neverSent { return (answer, false) }
     }
     return try await throughPhone(request, upload: upload, onSent: onSent)
   }
@@ -325,6 +348,7 @@ public final class GatewayService {
       // Asks after the answer; each message also gives the iPhone app time to keep working.
       switch try? await ask(.poll(id: id)) {
       case .pending(.unknown)?: throw confirmed ? Problem.requestLost : Problem.phoneUnreachable
+      case .pending(.lost)?: throw Problem.requestLost
       case .pending?: confirmed = true
       default:
         // Two messages and no acknowledgement: the iPhone is not there.
@@ -347,7 +371,8 @@ public final class GatewayService {
   }
 
   /// One message to the iPhone, given up after `sendTimeout`. A request that timed out may still
-  /// have arrived: it is sent again only with the same id, which the iPhone never runs twice.
+  /// have arrived: it is sent again only with the same id and only to the iPhone, which keeps a
+  /// turn's id for a day and never runs it twice.
   private func ask(_ message: LinkMessage) async throws -> LinkAck {
     let phone = self.phone
     let sleep = self.sleep
@@ -372,9 +397,31 @@ public final class GatewayService {
     switch ack {
     case .accepted, .pending: return
     case .refused(.unpaired): throw Problem.notPaired
-    case .refused(.version), .refused(.malformed): throw Problem.versionMismatch
+    case .refused(.version), .refused(.malformed), .token: throw Problem.versionMismatch
     case .refused(.incomplete): throw Problem.phoneUnreachable
+    case .refused(.lost): throw Problem.requestLost
     }
+  }
+}
+
+/// The reply the user last saw or heard. The next message answers it (`answers` in the turns
+/// contract): the gateway confirms an action it asked about only in a turn that names the turn
+/// that asked, so a reply that arrived but was never shown does not count, and nor does one from
+/// more than 5 minutes ago.
+public struct ShownReply: Equatable {
+  public static let keepFor: TimeInterval = 5 * 60
+
+  public let turnId: String
+  public let at: Date
+
+  public init(turnId: String, at: Date = Date()) {
+    self.turnId = turnId
+    self.at = at
+  }
+
+  /// What the next message answers, if anything.
+  public func answers(at now: Date = Date()) -> String? {
+    now.timeIntervalSince(at) < ShownReply.keepFor ? turnId : nil
   }
 }
 

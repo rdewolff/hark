@@ -10,11 +10,28 @@ public final class RelayEngine {
   public struct Pairing: Equatable {
     public let baseUrl: String
     public let token: String
+    /// Random and new with every pairing: the watch drops its copy of the token when it changes.
+    public let pairingId: String
 
-    public init(baseUrl: String, token: String) {
+    public init(baseUrl: String, token: String, pairingId: String) {
       self.baseUrl = baseUrl
       self.token = token
+      self.pairingId = pairingId
     }
+
+    /// The pairing JavaScript hands over, under the current id while it is the same pairing.
+    public static func handedOver(
+      baseUrl: String, token: String, current: Pairing?, makeId: () -> String = { UUID().uuidString }
+    ) -> Pairing {
+      if let current, current.baseUrl == baseUrl, current.token == token { return current }
+      return Pairing(baseUrl: baseUrl, token: token, pairingId: makeId())
+    }
+  }
+
+  /// The application context for the watch, which never holds the token (see `LinkContext`).
+  public static func context(for pairing: Pairing?) -> [String: Any] {
+    let context = pairing.map { LinkContext.paired(baseUrl: $0.baseUrl, pairingId: $0.pairingId) }
+    return (context ?? .unpaired).dictionary
   }
 
   public struct HTTPRequest: Equatable {
@@ -58,8 +75,8 @@ public final class RelayEngine {
   /// A turn can take about 40 seconds at the gateway, plus the upload.
   static let turnTimeout: TimeInterval = 75
   static let shortTimeout: TimeInterval = 20
-  /// Answers and recordings are forgotten after this long. Until then a request id is answered
-  /// from memory, never run again.
+  /// Answers and recordings are kept this long, in memory: until then the same request id is
+  /// answered from memory. A turn's id is kept longer, on disk (`TurnLedger`).
   static let keepFor: TimeInterval = 10 * 60
   /// The contract's limit for one recording.
   static let maxUpload = 2 * 1024 * 1024
@@ -72,12 +89,15 @@ public final class RelayEngine {
   private let gateway: Gateway
   private let outbox: Outbox
   private let pairing: () -> Pairing?
+  private let ledger: TurnLedger
   private let now: () -> Date
   /// True while a request or a delivery is under way: the app holds a background task meanwhile.
   private let onBusy: (Bool) -> Void
 
   private var jobs: [String: (job: Job, at: Date)] = [:]
   private var uploads: [String: (parts: [Int: Data], at: Date)] = [:]
+  /// Answers being sent now: a poll meanwhile does not start sending them again from the start.
+  private var delivering: Set<String> = []
   private var busy = 0 {
     didSet {
       if (oldValue == 0) != (busy == 0) { onBusy(busy > 0) }
@@ -86,11 +106,13 @@ public final class RelayEngine {
 
   public init(
     gateway: Gateway, outbox: Outbox, pairing: @escaping () -> Pairing?,
-    now: @escaping () -> Date = Date.init, onBusy: @escaping (Bool) -> Void = { _ in }
+    ledger: TurnLedger = TurnLedger(file: nil), now: @escaping () -> Date = Date.init,
+    onBusy: @escaping (Bool) -> Void = { _ in }
   ) {
     self.gateway = gateway
     self.outbox = outbox
     self.pairing = pairing
+    self.ledger = ledger
     self.now = now
     self.onBusy = onBusy
   }
@@ -121,8 +143,13 @@ public final class RelayEngine {
       case .answered:
         deliver(id)
         return LinkAck.pending(.sent).dictionary
-      case nil: return LinkAck.pending(.unknown).dictionary
+      case nil: return LinkAck.pending(ledger.contains(id) ? .lost : .unknown).dictionary
       }
+    case .token:
+      guard let pairing = pairing() else { return LinkAck.refused(.unpaired).dictionary }
+      return LinkAck.token(
+        LinkCredentials(pairingId: pairing.pairingId, baseUrl: pairing.baseUrl, token: pairing.token)
+      ).dictionary
     case .result, .part:
       return LinkAck.refused(.malformed).dictionary
     }
@@ -136,6 +163,12 @@ public final class RelayEngine {
       return .accepted
     }
     guard let pairing = pairing() else { return .refused(.unpaired) }
+    // Started before and its answer is gone (past 10 minutes, or iOS ended the app): the turn may
+    // have run.
+    if request.route == .turn && ledger.contains(request.id) {
+      uploads[request.id] = nil
+      return .refused(.lost)
+    }
     var recording: Data?
     if request.route == .turn && request.text == nil {
       guard let parts = uploads[request.id]?.parts, request.uploadParts > 0,
@@ -146,6 +179,7 @@ public final class RelayEngine {
     guard let http = RelayEngine.httpRequest(for: request, recording: recording, pairing: pairing)
     else { return .refused(.malformed) }
     uploads[request.id] = nil
+    if request.route == .turn { ledger.add(request.id) }
     jobs[request.id] = (.running, now())
     busy += 1
     gateway.send(http) { [weak self] response in
@@ -161,30 +195,35 @@ public final class RelayEngine {
   /// Sends an answer as messages while the watch takes them; whatever is left once it stops
   /// (or when it is not running at all) is queued for its next launch.
   private func deliver(_ id: String) {
-    guard case .answered(let messages, let audio)? = jobs[id]?.job else { return }
+    guard case .answered(let messages, let audio)? = jobs[id]?.job, !delivering.contains(id)
+    else { return }
+    delivering.insert(id)
     busy += 1
-    send(messages, from: 0, audio: audio)
+    send(id, messages, from: 0, audio: audio)
   }
 
-  private func send(_ messages: [LinkMessage], from index: Int, audio: (data: Data, mime: String)?) {
-    guard index < messages.count else {
-      busy -= 1
-      return
-    }
+  private func send(
+    _ id: String, _ messages: [LinkMessage], from index: Int, audio: (data: Data, mime: String)?
+  ) {
+    guard index < messages.count else { return delivered(id) }
     guard outbox.isReachable else {
       enqueue(Array(messages[index...]), audio: audio)
-      busy -= 1
-      return
+      return delivered(id)
     }
-    outbox.send(messages[index].dictionary) { [weak self] delivered in
+    outbox.send(messages[index].dictionary) { [weak self] taken in
       guard let self else { return }
-      if delivered {
-        self.send(messages, from: index + 1, audio: audio)
+      if taken {
+        self.send(id, messages, from: index + 1, audio: audio)
       } else {
         self.enqueue(Array(messages[index...]), audio: audio)
-        self.busy -= 1
+        self.delivered(id)
       }
     }
+  }
+
+  private func delivered(_ id: String) {
+    delivering.remove(id)
+    busy -= 1
   }
 
   /// Queued messages arrive in order. The spoken reply goes as one file instead of parts.
@@ -241,14 +280,19 @@ public final class RelayEngine {
       let url = base.appendingPathComponent("v1/turns")
       if let text = request.text {
         headers["content-type"] = "application/json"
-        let body = try? JSONSerialization.data(withJSONObject: ["text": text, "speak": request.speak])
+        var json: [String: Any] = ["text": text, "speak": request.speak]
+        if let answers = request.answers { json["answers"] = answers }
+        let body = try? JSONSerialization.data(withJSONObject: json)
         return HTTPRequest(
           method: "POST", url: url, headers: headers, body: body, timeout: turnTimeout)
       }
       guard let recording, let mime = request.mime else { return nil }
       headers["content-type"] = mime
+      var query: [URLQueryItem] = []
+      if !request.speak { query.append(URLQueryItem(name: "speak", value: "0")) }
+      if let answers = request.answers { query.append(URLQueryItem(name: "answers", value: answers)) }
       var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
-      if !request.speak { components?.queryItems = [URLQueryItem(name: "speak", value: "0")] }
+      if !query.isEmpty { components?.queryItems = query }
       guard let target = components?.url else { return nil }
       return HTTPRequest(
         method: "POST", url: target, headers: headers, body: recording, timeout: turnTimeout)

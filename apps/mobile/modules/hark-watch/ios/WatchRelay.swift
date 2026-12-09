@@ -27,6 +27,9 @@ final class WatchRelay: NSObject {
       if self.pairing == nil { self.pairing = PairingKeychain.load() }
       return self.pairing
     },
+    ledger: TurnLedger(
+      file: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+        .appendingPathComponent("HarkWatchRelay/turns.json")),
     onBusy: { [weak self] busy in self?.holdBackgroundTask(busy) })
 
   /// From `didFinishLaunching`, so a message that launched the app is answered.
@@ -43,24 +46,37 @@ final class WatchRelay: NSObject {
     WCSession.default.activate()
   }
 
-  /// JavaScript hands over the pairing when it loads or changes it; nil when the app is unpaired.
-  func setPairing(_ next: RelayEngine.Pairing?) {
+  /// JavaScript hands over the pairing when it loads or changes it (`clearPairing` once the app is
+  /// unpaired). The same address and token keep their pairing id, so the watch keeps its token.
+  func setPairing(baseUrl: String, token: String) {
     queue.async {
-      if next != self.pairing { PairingKeychain.save(next) }
+      let current = self.pairing ?? PairingKeychain.load()
+      let next = RelayEngine.Pairing.handedOver(baseUrl: baseUrl, token: token, current: current)
+      if next != current { PairingKeychain.save(next) }
       self.pairing = next
       self.shareWithWatch()
     }
   }
 
-  /// The watch gets the address and token by application context, so it can reach the gateway by
-  /// itself where its network allows; an empty context takes them back. Sent only when it differs
-  /// from the last one sent.
+  /// Deletes the Keychain copy even when it was never read into memory (a launch before the first
+  /// unlock).
+  func clearPairing() {
+    queue.async {
+      PairingKeychain.save(nil)
+      self.pairing = nil
+      self.shareWithWatch()
+    }
+  }
+
+  /// The watch learns by application context whether the iPhone is paired, the gateway's address
+  /// and the pairing's id; it asks for the token by message (`LinkMessage.token`), because
+  /// WatchConnectivity writes the context to a plain file on both devices. Sent only when it
+  /// differs from the last one sent.
   private func shareWithWatch() {
     let session = WCSession.default
     guard session.activationState == .activated, session.isPaired, session.isWatchAppInstalled
     else { return }
-    let context = LinkPairing.context(
-      pairing.map { LinkPairing(baseUrl: $0.baseUrl, token: $0.token) })
+    let context = RelayEngine.context(for: pairing)
     guard !(session.applicationContext as NSDictionary).isEqual(to: context) else { return }
     try? session.updateApplicationContext(context)
   }

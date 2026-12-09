@@ -9,12 +9,14 @@ import Testing
       .request(LinkRequest(id: "a", route: .state)),
       .request(LinkRequest(id: "b", route: .turn, text: "What's running?", speak: true)),
       .request(LinkRequest(id: "c", route: .turn, mime: "audio/mp4", uploadParts: 3, speak: false)),
+      .request(LinkRequest(id: "e", route: .turn, text: "Yes, stop it", speak: true, answers: "turn_1")),
       .request(LinkRequest(id: "d", route: .clearInbox)),
       .upload(id: "c", index: 2, data: Data([1, 2, 3])),
       .poll(id: "b"),
       .result(LinkResult(id: "b", status: 200, body: Data("{}".utf8))),
       .result(LinkResult(id: "b", status: 200, body: nil, bodyParts: 2, audioParts: 4, audioMime: "audio/mpeg")),
       .part(id: "b", kind: .audio, index: 3, data: Data([9])),
+      .token,
     ]
     for message in messages {
       #expect(LinkMessage(message.dictionary) == message)
@@ -33,17 +35,36 @@ import Testing
   }
 
   @Test func acknowledgementsSurviveTheTrip() {
-    for ack: LinkAck in [.accepted, .refused(.unpaired), .refused(.incomplete), .pending(.working), .pending(.unknown)] {
+    let acks: [LinkAck] = [
+      .accepted, .refused(.unpaired), .refused(.incomplete), .refused(.lost), .pending(.working),
+      .pending(.unknown), .pending(.lost),
+      .token(LinkCredentials(pairingId: "p1", baseUrl: "https://mac.tail.ts.net:8443", token: "tok")),
+    ]
+    for ack in acks {
       #expect(LinkAck(ack.dictionary) == ack)
     }
     #expect(LinkAck(["v": 7, "ack": "accepted"]) == .refused(.version))
+    #expect(LinkAck(["v": 1, "ack": "token", "pairingId": "p1", "baseUrl": "https://h"]) == nil)
   }
 
-  @Test func pairingTravelsByContextAndCanBeTakenBack() {
-    let pairing = LinkPairing(baseUrl: "https://mac.tail.ts.net:8443", token: "tok")
-    #expect(LinkPairing.from(context: LinkPairing.context(pairing)) == .some(pairing))
-    #expect(LinkPairing.from(context: LinkPairing.context(nil)) == .some(nil))
-    #expect(LinkPairing.from(context: ["v": 3]) == nil)
+  @Test func theContextSaysWhetherPairedAndNeverHoldsTheToken() {
+    let pairing = RelayEngine.Pairing(baseUrl: "https://mac.tail.ts.net:8443", token: "secret-token", pairingId: "p1")
+    let context = RelayEngine.context(for: pairing)
+    #expect(LinkContext(context) == .paired(baseUrl: "https://mac.tail.ts.net:8443", pairingId: "p1"))
+    let written = String(decoding: try! PropertyListSerialization.data(fromPropertyList: context, format: .xml, options: 0), as: UTF8.self)
+    #expect(!written.contains("secret-token"), "WatchConnectivity writes the context to a file")
+    #expect(LinkContext(RelayEngine.context(for: nil)) == .unpaired)
+    // None received yet, or one of another build: nothing to go by.
+    #expect(LinkContext([:]) == nil)
+    #expect(LinkContext(["v": 3, "paired": false]) == nil)
+  }
+
+  @Test func aNewPairingGetsANewIdAndTheSameOneKeepsIt() {
+    let first = RelayEngine.Pairing.handedOver(baseUrl: "https://a", token: "t1", current: nil, makeId: { "id1" })
+    #expect(first.pairingId == "id1")
+    #expect(RelayEngine.Pairing.handedOver(baseUrl: "https://a", token: "t1", current: first, makeId: { "id2" }) == first)
+    #expect(RelayEngine.Pairing.handedOver(baseUrl: "https://a", token: "t2", current: first, makeId: { "id2" }).pairingId == "id2")
+    #expect(RelayEngine.Pairing.handedOver(baseUrl: "https://b", token: "t1", current: first, makeId: { "id3" }).pairingId == "id3")
   }
 
   @Test func splitsIntoPartsThatFitAMessage() {

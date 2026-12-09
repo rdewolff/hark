@@ -73,15 +73,42 @@ private func coreSource(_ file: String) throws -> String {
   }
 
   @Test func retriesOnlyWhatIsSafeToRepeat() {
-    #expect(Problem.phoneUnreachable.canRetry)
-    #expect(Problem.gateway(GatewayError(code: "no_speech", message: "", status: 422)).canRetry)
-    #expect(Problem.gateway(GatewayError(code: "network", message: "", status: 0, neverSent: true)).canRetry)
+    // It may be on the iPhone: the same id, which the iPhone never runs twice.
+    #expect(Problem.phoneUnreachable.retry == .sameRequest)
+    // Answered: under the same id the iPhone would repeat the answer, so a new request.
+    #expect(Problem.gateway(GatewayError(code: "network", message: "", status: 0, neverSent: true)).retry == .newRequest)
+    #expect(Problem.gateway(GatewayError(code: "openai_quota", message: "", status: 429)).retry == .newRequest)
+    #expect(Problem.gateway(GatewayError(code: "no_speech", message: "", status: 422)).retry == .record)
+    #expect(Problem.recordingFailed.retry == .record)
     // The connection dropped after the message left: it may have started work already.
-    #expect(!Problem.gateway(GatewayError(code: "network", message: "", status: 0)).canRetry)
-    #expect(!Problem.gateway(GatewayError(code: "turn_failed", message: "", status: 502)).canRetry)
-    #expect(!Problem.noAnswer.canRetry)
-    #expect(!Problem.requestLost.canRetry)
-    #expect(!Problem.gateway(GatewayError(code: "t3_auth_expired", message: "", status: 503)).canRetry)
+    #expect(Problem.gateway(GatewayError(code: "network", message: "", status: 0)).retry == .none)
+    #expect(Problem.gateway(GatewayError(code: "turn_failed", message: "", status: 502)).retry == .none)
+    #expect(Problem.noAnswer.retry == .none)
+    #expect(Problem.requestLost.retry == .none)
+    #expect(Problem.gateway(GatewayError(code: "t3_auth_expired", message: "", status: 503)).retry == .none)
+  }
+
+  /// What the next message answers: the reply the user saw, for 5 minutes.
+  @Test func answersTheReplyShownInTheLastFiveMinutes() {
+    let shown = ShownReply(turnId: "turn_1", at: Date(timeIntervalSince1970: 0))
+    #expect(shown.answers(at: Date(timeIntervalSince1970: 60)) == "turn_1")
+    #expect(shown.answers(at: Date(timeIntervalSince1970: ShownReply.keepFor - 1)) == "turn_1")
+    #expect(shown.answers(at: Date(timeIntervalSince1970: ShownReply.keepFor)) == nil)
+  }
+
+  /// The fallback voice's language, among the user's: "OK." alone used to read as Polish.
+  @Test func picksTheReplysLanguageAmongTheUsers() {
+    let preferred = ["fr-CH", "en-US"]
+    #expect(ReplyLanguage.pick("OK.", preferred: preferred) == "en-US")
+    #expect(ReplyLanguage.pick("Deux fils de discussion sont en cours, et la migration est terminée.", preferred: preferred) == "fr-CH")
+    #expect(ReplyLanguage.pick("Two threads are working, and the migration finished.", preferred: preferred) == "en-US")
+    #expect(ReplyLanguage.pick("Zwei Threads laufen gerade.", preferred: ["en-US"]) == "en-US")
+    #expect(ReplyLanguage.pick("Two threads.", preferred: []) == nil)
+    #expect(ReplyLanguage.pick("Deux fils sont en cours.", preferred: ["fr-FR", "fr-CH", "en-US"]) == "fr-FR")
+    #expect(ReplyLanguage.naturalLanguage("zh-Hant-TW") == .traditionalChinese)
+    #expect(ReplyLanguage.naturalLanguage("zh-TW") == .traditionalChinese)
+    #expect(ReplyLanguage.naturalLanguage("zh-Hans-CN") == .simplifiedChinese)
+    #expect(ReplyLanguage.naturalLanguage("pt-BR") == .portuguese)
   }
 
   @Test func saysHowLongAgo() {

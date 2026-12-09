@@ -59,6 +59,9 @@ final class CallAudioEngine: CallAudio {
   }
 
   func stop() {
+    // Never started, or stopped already: a call hung up while it connected opens no microphone,
+    // not even to close it.
+    guard onChunk != nil else { return }
     engine.inputNode.removeTap(onBus: 0)
     generation += 1
     scheduled = 0

@@ -65,16 +65,35 @@ public enum Problem: Error, Equatable {
     }
   }
 
-  /// Sending the same message again is safe: it never reached the gateway, or the gateway refused
-  /// it before doing anything. A message can start work in T3 Code, so anything less certain
-  /// (a dropped connection, a failure halfway) is not offered again.
-  public var canRetry: Bool {
+  /// What "Try again" does after a message failed this way. A message can start work in T3 Code,
+  /// so it is offered only where sending it again cannot run it twice; anything less certain (a
+  /// dropped connection, a failure halfway) is not offered.
+  public var retry: Retry {
     switch self {
-    case .phoneUnreachable, .recordingFailed: return true
+    case .phoneUnreachable: return .sameRequest
+    case .recordingFailed: return .record
     case .gateway(let error):
-      return error.code == "network" ? error.neverSent : ["no_speech", "openai_quota"].contains(error.code)
-    default: return false
+      switch error.code {
+      case "no_speech": return .record
+      // The gateway, or the iPhone for it, answered: the message was never sent, or refused before
+      // anything was done. Under its old id the iPhone would only repeat that answer.
+      case "network": return error.neverSent ? .newRequest : .none
+      case "openai_quota": return .newRequest
+      default: return .none
+      }
+    default: return .none
     }
+  }
+
+  public enum Retry: Equatable {
+    /// The same request again, under its id and through the iPhone only: it may have reached the
+    /// iPhone, which runs an id once and keeps a turn's id for a day.
+    case sameRequest
+    /// The message again, as a new request.
+    case newRequest
+    /// Record a new message: nothing was heard in this one.
+    case record
+    case none
   }
 }
 

@@ -1,6 +1,5 @@
 import AVFAudio
 import Foundation
-import NaturalLanguage
 import os
 
 private let log = Logger(subsystem: "dev.hark.voice.watch", category: "audio")
@@ -118,14 +117,15 @@ extension Recorder: AVAudioRecorderDelegate {
 final class ReplyPlayer: NSObject {
   var onChange: ((Bool) -> Void)?
   private var player: AVAudioPlayer?
+  /// What the synthesizer is saying: the end of anything else (stopped meanwhile) is ignored, so
+  /// it cannot deactivate the audio session under a call that started since.
+  private var utterance: AVSpeechUtterance?
   private let synthesizer = AVSpeechSynthesizer()
 
   override init() {
     super.init()
     synthesizer.delegate = self
   }
-
-  var isPlaying: Bool { (player?.isPlaying ?? false) || synthesizer.isSpeaking }
 
   /// Plays the gateway's audio; when the watch cannot play it (a format it does not read), it
   /// says `text` itself instead.
@@ -159,14 +159,16 @@ final class ReplyPlayer: NSObject {
     }
     let utterance = AVSpeechUtterance(string: text)
     utterance.voice = ReplyPlayer.voice(for: text)
+    self.utterance = utterance
     synthesizer.speak(utterance)
     onChange?(true)
   }
 
   func stop() {
-    let wasPlaying = player != nil || synthesizer.isSpeaking
+    let wasPlaying = player != nil || utterance != nil
     player?.stop()
     player = nil
+    utterance = nil
     if synthesizer.isSpeaking { synthesizer.stopSpeaking(at: .immediate) }
     guard wasPlaying else { return }
     try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
@@ -181,6 +183,7 @@ final class ReplyPlayer: NSObject {
 
   private func finished() {
     player = nil
+    utterance = nil
     try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     onChange?(false)
   }
@@ -194,9 +197,13 @@ final class ReplyPlayer: NSObject {
     }
   }
 
+  /// A voice for the reply's language as the user set it (with its region), else any voice of
+  /// that language, else the watch's.
   static func voice(for text: String) -> AVSpeechSynthesisVoice? {
-    let language = NLLanguageRecognizer.dominantLanguage(for: text)?.rawValue
+    let language = ReplyLanguage.pick(text, preferred: Locale.preferredLanguages)
+    let code = language.flatMap { Locale.Language(identifier: $0).languageCode?.identifier }
     return language.flatMap(AVSpeechSynthesisVoice.init(language:))
+      ?? code.flatMap(AVSpeechSynthesisVoice.init(language:))
       ?? AVSpeechSynthesisVoice(language: AVSpeechSynthesisVoice.currentLanguageCode())
   }
 }
@@ -212,6 +219,9 @@ extension ReplyPlayer: AVAudioPlayerDelegate {
 
 extension ReplyPlayer: AVSpeechSynthesizerDelegate {
   nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
-    Task { @MainActor in self.finished() }
+    Task { @MainActor in
+      guard self.utterance === utterance else { return }
+      self.finished()
+    }
   }
 }

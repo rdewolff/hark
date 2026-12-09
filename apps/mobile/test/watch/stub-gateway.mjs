@@ -10,7 +10,9 @@
 //
 // The first line it prints is "listening <url>". Tests steer it without a token:
 //   POST /__stub/scenario  {"turn": "no_speech", "turnDelayMs": 3000, "refuseWatch": true, ...}
-//   GET  /__stub/log       every request so far: method, path, user agent, sizes, x-hark-seq
+//   GET  /__stub/log       every request so far: method, path, user agent, sizes, x-hark-seq, and
+//                          for turns the `answers` sent and the `turnId` answered
+//   GET  /__stub/calls     relay calls: sequence numbers and audio received, mute, attaches
 //   POST /__stub/reset
 
 import { randomBytes } from "node:crypto";
@@ -54,6 +56,9 @@ function defaultScenario() {
     turn: "ok",
     turnDelayMs: 1200,
     speak: true,
+    // A turn's connection is closed once its body has arrived: it reached the gateway, and no
+    // answer comes back.
+    dropTurn: false,
     // Requests from the watch app (user agent HarkWatch/…) get their connection closed, as if
     // the watch could not reach the gateway.
     refuseWatch: false,
@@ -63,7 +68,10 @@ function defaultScenario() {
     voiceConfigured: true,
     // "ok", or an error code POST /v1/calls answers with.
     call: "ok",
-    // "normal" plays the script; "silent" sends nothing at all after the response starts.
+    // How long POST /v1/calls takes to answer (the gateway waits for OpenAI's session).
+    callDelayMs: 0,
+    // "normal" plays the script; "silent" sends nothing at all after the response starts; "drop"
+    // breaks the first stream after its first frames, with the gateway unreachable for a second.
     callScript: "normal",
   };
 }
@@ -166,10 +174,15 @@ function silentMp3(seconds) {
   return Buffer.concat(Array.from({ length: count }, () => frame));
 }
 
-async function turn(request, response, url) {
+async function turn(request, response, url, entry) {
   const type = (request.headers["content-type"] ?? "").split(";")[0].trim().toLowerCase();
   const { body, size, over } = await readBody(request, MAX_TURN_BYTES);
   if (over) return fail(response, 413, "bad_request", "The recording is over 2 MB.");
+  if (scenario.dropTurn) {
+    entry.dropped = true;
+    request.socket.destroy();
+    return;
+  }
   let transcript;
   let speak;
   if (type === "application/json") {
@@ -184,10 +197,12 @@ async function turn(request, response, url) {
       return fail(response, 400, "bad_request", "Text must be 1 to 4000 characters.");
     transcript = text;
     speak = parsed.speak === true;
+    entry.answers = typeof parsed.answers === "string" ? parsed.answers : null;
   } else if (AUDIO_TYPES.has(type)) {
     if (size === 0) return fail(response, 400, "bad_request", "The recording is empty.");
     transcript = "What's running right now?";
     speak = url.searchParams.get("speak") !== "0";
+    entry.answers = url.searchParams.get("answers");
   } else {
     return fail(response, 400, "bad_request", "Send JSON text or one recording.");
   }
@@ -199,8 +214,9 @@ async function turn(request, response, url) {
     const reply =
       "Two threads are working: the login redirect fix and the dark mode toggle, which has a question for you. The billing migration finished half an hour ago.";
     const audio = speak && scenario.speak ? (REPLY_AUDIO ?? silentMp3(reply.length / 15)) : null;
+    entry.turnId = `turn_${randomBytes(6).toString("hex")}`;
     send(response, 200, {
-      turnId: `turn_${randomBytes(6).toString("hex")}`,
+      turnId: entry.turnId,
       transcript,
       reply,
       audio: audio ? { mime: "audio/mpeg", base64: audio.toString("base64") } : null,
@@ -223,6 +239,17 @@ function frame(type, payload = Buffer.alloc(0)) {
 
 const json = (type, value) => frame(type, Buffer.from(JSON.stringify(value), "utf8"));
 
+/** Runs of equal bytes, `[byte, count]`: what a test's marked audio chunks arrived as. */
+function runs(buffer) {
+  const out = [];
+  for (const byte of buffer) {
+    const last = out.at(-1);
+    if (last && last[0] === byte) last[1]++;
+    else out.push([byte, 1]);
+  }
+  return out;
+}
+
 /** 100 ms of a soft tone, PCM16 little-endian, mono, 16 kHz: the assistant's "voice". */
 function tone(index) {
   const samples = 1600;
@@ -242,6 +269,7 @@ function startCall() {
     timers: [],
     seqs: [],
     bytes: 0,
+    uploads: [],
     muted: false,
     texts: [],
     closed: false,
@@ -336,6 +364,14 @@ function attachStream(call, response) {
   });
   if (scenario.callScript === "silent") return;
   playScript(call);
+  if (scenario.callScript === "drop" && call.attaches === 1) {
+    // The network goes away for a second: the stream breaks, and nothing connects meanwhile.
+    later(call, 300, () => {
+      scenario.down = true;
+      setTimeout(() => (scenario.down = false), 1_000);
+      response.destroy();
+    });
+  }
 }
 
 function closeCall(call, reason) {
@@ -364,6 +400,7 @@ async function callRoute(request, response, parts) {
       return fail(response, 400, "bad_request", "Send 20 ms to 1 s of PCM16 with x-hark-seq.");
     call.seqs.push(seq);
     call.bytes += body.length;
+    call.uploads.push({ seq, runs: runs(body) });
     return send(response, 204);
   }
   if (request.method === "POST" && action === "mute") {
@@ -453,7 +490,7 @@ async function handle(request, response) {
   if (request.method === "GET" && url.pathname === "/v1/state")
     return send(response, 200, snapshot());
   if (request.method === "POST" && url.pathname === "/v1/turns")
-    return turn(request, response, url);
+    return turn(request, response, url, entry);
   if (request.method === "DELETE" && url.pathname === "/v1/inbox") {
     state.inbox = [];
     broadcast({ type: "inbox", inbox: [] });
@@ -494,6 +531,8 @@ async function handle(request, response) {
       parsed.audio?.rate !== 16_000
     )
       return fail(response, 400, "bad_request", "Relay calls carry PCM16 at 16 kHz.");
+    if (scenario.callDelayMs)
+      await new Promise((resolve) => setTimeout(resolve, scenario.callDelayMs));
     const error = ERRORS[scenario.call];
     if (error) return fail(response, error[0], scenario.call, error[1]);
     for (const open of calls.values()) closeCall(open, "replaced");
@@ -516,15 +555,18 @@ async function control(request, response, url) {
     return send(
       response,
       200,
-      [...calls.values()].map(({ callId, seqs, bytes, muted, texts, closed, attaches }) => ({
-        callId,
-        seqs,
-        bytes,
-        muted,
-        texts,
-        closed,
-        attaches: attaches ?? 0,
-      })),
+      [...calls.values()].map(
+        ({ callId, seqs, bytes, uploads, muted, texts, closed, attaches }) => ({
+          callId,
+          seqs,
+          bytes,
+          uploads,
+          muted,
+          texts,
+          closed,
+          attaches: attaches ?? 0,
+        }),
+      ),
     );
   if (request.method === "POST" && url.pathname === "/__stub/reset") {
     scenario = defaultScenario();

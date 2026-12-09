@@ -18,6 +18,7 @@ final class AppModel {
 
   struct Reply: Equatable {
     let requestId: String
+    let turnId: String
     let transcript: String
     let text: String
     /// The gateway's spoken reply and its content type; without one the watch speaks `text`.
@@ -32,11 +33,12 @@ final class AppModel {
     let retry: Retry
   }
 
-  /// What "Try again" does after a failure.
+  /// What "Try again" does after a failure (`Problem.retry`).
   enum Retry: Equatable {
-    /// Send the same message again, under the same id: nothing of it reached the gateway, and the
-    /// iPhone never runs one id twice.
+    /// The same request again, under its id and through the iPhone only.
     case resend(GatewayService.TurnInput, id: String)
+    /// The same message again, as a new request.
+    case sendAgain(GatewayService.TurnInput)
     /// Record a new message (nothing was heard in the last one).
     case record
     case none
@@ -60,9 +62,13 @@ final class AppModel {
 
   let service: GatewayService
   private let link = PhoneLink()
+  /// The iPhone's pairing, and its token for the requests the watch sends itself.
+  private let phonePairing: WatchPairing
   private let recorder = Recorder()
   private let player = ReplyPlayer()
   private var meter: Task<Void, Never>?
+  /// The next message answers this reply (`answers`), if it is recent enough.
+  private var shownReply: ShownReply?
 
   var audience: Audience { service.audience }
   var setupNotice: String? { snapshot.flatMap(Wording.setupNotice) }
@@ -73,8 +79,10 @@ final class AppModel {
 
   init() {
     let chooser = TransportChooser(probe: { await GatewayClient.health($0, timeout: 3) })
-    service = GatewayService(phone: link, chooser: chooser)
-    link.onPairing = { [weak self] in self?.pairingChanged($0) }
+    let service = GatewayService(phone: link, chooser: chooser)
+    self.service = service
+    phonePairing = WatchPairing(vault: WatchKeychain(), ask: { try await service.credentials() })
+    link.onContext = { [weak self] in self?.contextArrived($0) }
     link.onMessage = { [weak self] in self?.service.receive($0) }
     link.onAudioFile = { [weak self] in self?.service.receiveAudioFile(id: $0, data: $1, mime: $2) }
     service.onAudio = { [weak self] in self?.audioArrived($0, $1, mime: $2) }
@@ -92,7 +100,8 @@ final class AppModel {
       if let baseUrl = defaults.string(forKey: "HarkTestBaseUrl"),
         let token = defaults.string(forKey: "HarkTestToken")
       {
-        pairingChanged(LinkPairing(baseUrl: baseUrl, token: token))
+        service.pairing = LinkPairing(baseUrl: baseUrl, token: token)
+        paired = true
       }
     #endif
     // The first state needs the pairing, which comes with the session's activation.
@@ -123,6 +132,8 @@ final class AppModel {
 
   private func refreshOnce() async {
     defer { direct = service.chooser.known(for: service.pairing) == .direct }
+    // The token could not be asked for when the pairing came (the iPhone was away): again now.
+    if phonePairing.needsToken { Task { await fetchToken() } }
     do {
       let snapshot = try await service.state()
       self.snapshot = snapshot
@@ -151,16 +162,28 @@ final class AppModel {
     } catch {}
   }
 
-  private func pairingChanged(_ pairing: LinkPairing?) {
-    let changed = pairing != service.pairing
-    service.pairing = pairing
-    if changed { direct = false }
-    if pairing == nil {
+  /// The iPhone's context: whether it is paired, and which pairing. The token is asked for by
+  /// message when this pairing's is not on the watch yet.
+  private func contextArrived(_ context: LinkContext) {
+    guard phonePairing.update(context) else { return }
+    pairingChanged()
+    Task { await fetchToken() }
+  }
+
+  private func fetchToken() async {
+    if await phonePairing.fetchToken() { pairingChanged() }
+  }
+
+  /// The pairing changed, or its token came: the screens and the next requests follow.
+  private func pairingChanged() {
+    service.pairing = phonePairing.pairing
+    direct = false
+    if phonePairing.paired == false {
       unpaired()
     } else {
       paired = true
     }
-    if changed { Task { await refresh() } }
+    Task { await refresh() }
   }
 
   /// Hark on the iPhone was unpaired: nothing of the workspace stays on screen or on the watch.
@@ -234,7 +257,8 @@ final class AppModel {
   func retry() {
     guard case .failed(let failure) = talk else { return }
     switch failure.retry {
-    case .resend(let input, let id): send(input, id: id)
+    case .resend(let input, let id): send(input, id: id, phoneOnly: true)
+    case .sendAgain(let input): send(input)
     case .record: Task { await startRecording() }
     case .none: talk = .idle
     }
@@ -254,15 +278,18 @@ final class AppModel {
     player.stop()
   }
 
-  private func send(_ input: GatewayService.TurnInput, id: String = UUID().uuidString) {
+  private func send(
+    _ input: GatewayService.TurnInput, id: String = UUID().uuidString, phoneOnly: Bool = false
+  ) {
     player.stop()
     talk = .sending
     // Through the iPhone, an answer can arrive after this app was suspended; it is shown then.
     PendingTurn.save(id)
+    let answers = shownReply?.answers()
     Task { @MainActor in
       do {
         let reply = try await BackgroundTime.keep("Sending a message to Hark") {
-          try await self.service.turn(input, id: id) {
+          try await self.service.turn(input, id: id, answers: answers, phoneOnly: phoneOnly) {
             if case .sending = self.talk { self.talk = .working }
           }
         }
@@ -282,10 +309,11 @@ final class AppModel {
     threads = reply.response.threads
     inbox = reply.response.inbox
     let shown = Reply(
-      requestId: reply.requestId, transcript: reply.response.transcript,
-      text: reply.response.reply, audio: reply.audio, audioMime: reply.audioMime,
-      audioToFollow: reply.audioToFollow)
+      requestId: reply.requestId, turnId: reply.response.turnId,
+      transcript: reply.response.transcript, text: reply.response.reply, audio: reply.audio,
+      audioMime: reply.audioMime, audioToFollow: reply.audioToFollow)
     talk = .reply(shown)
+    shownReply = ShownReply(turnId: shown.turnId)
     WKInterfaceDevice.current().play(.notification)
     if shown.audioToFollow {
       Task { @MainActor in
@@ -311,14 +339,16 @@ final class AppModel {
     }
   }
 
-  /// The spoken reply came after its text, through the iPhone: played once, if it is still showing.
+  /// The spoken reply came after its text, through the iPhone: kept for Replay if the reply is
+  /// still showing, and played once if the watch has not begun saying it itself meanwhile.
   private func audioArrived(_ id: String, _ data: Data, mime: String) {
     guard case .reply(var reply) = talk, reply.requestId == id, reply.audio == nil else { return }
+    let awaited = reply.audioToFollow
     reply.audio = data
     reply.audioMime = mime
     reply.audioToFollow = false
     talk = .reply(reply)
-    say(reply)
+    if awaited { say(reply) }
   }
 
   /// An answer the iPhone queued while this app was not running: shown if it answers the last
@@ -347,8 +377,12 @@ final class AppModel {
   }
 
   private func retry(after problem: Problem, _ input: GatewayService.TurnInput, id: String) -> Retry {
-    if case .gateway(let error) = problem, error.code == "no_speech" { return .record }
-    return problem.canRetry ? .resend(input, id: id) : .none
+    switch problem.retry {
+    case .sameRequest: return .resend(input, id: id)
+    case .newRequest: return .sendAgain(input)
+    case .record: return .record
+    case .none: return .none
+    }
   }
 
   private func fail(_ problem: Problem, retry: Retry) {
@@ -392,9 +426,13 @@ enum BackgroundTime {
   static func keep<T>(_ reason: String, _ work: () async throws -> T) async rethrows -> T {
     let done = DispatchSemaphore(value: 0)
     ProcessInfo.processInfo.performExpiringActivity(withReason: reason) { expired in
-      // The activity lasts while this block runs; when time is up it is called again with
-      // `expired` and must return at once.
-      if !expired { done.wait() }
+      // The activity lasts while the first call of this block runs. When time is up the block is
+      // called again with `expired`: it releases the first call, so the time goes back at once.
+      if expired {
+        done.signal()
+      } else {
+        done.wait()
+      }
     }
     defer { done.signal() }
     return try await work()

@@ -56,9 +56,23 @@ final class VirtualClock: CallClock {
     #expect(frames[0].json?["type"] as? String == "session.started")
   }
 
-  @Test func refusesALengthNoFrameHas() {
+  /// Lengths over the limit, including those with the top bit set, which a 32-bit watch
+  /// (arm64_32) used to turn into a negative Int that passed the check and crashed the app.
+  @Test(arguments: [0x8000_0000, 0xffff_ffff, UInt32(RelayFrameParser.maxPayload) + 1] as [UInt32])
+  func refusesALengthNoFrameHas(_ length: UInt32) {
     var parser = RelayFrameParser()
-    #expect(throws: RelayFrameParser.Malformed.self) { try parser.push(Data([0x01, 0xff, 0xff, 0xff, 0xff])) }
+    var bytes = Data([0x01])
+    withUnsafeBytes(of: length.bigEndian) { bytes.append(contentsOf: $0) }
+    #expect(throws: RelayFrameParser.Malformed.self) { try parser.push(bytes) }
+  }
+
+  @Test func readsTheLengthUnsigned() {
+    #expect(RelayFrameParser.length(Data([0x80, 0, 0, 0])) == 0x8000_0000)
+    #expect(RelayFrameParser.length(Data([0xff, 0xff, 0xff, 0xff])) == 0xffff_ffff)
+    #expect(RelayFrameParser.length(Data([0, 0, 0x0c, 0x80])) == 3_200)
+    // From inside a larger buffer, as the parser reads it.
+    let buffer = Data([0x01, 0, 0, 0x0c, 0x80, 9])
+    #expect(RelayFrameParser.length(buffer[1..<5]) == 3_200)
   }
 }
 
@@ -150,6 +164,7 @@ final class FakeCallAudio: CallAudio {
   var played: [Data] = []
   var flushes = 0
   private var onChunk: ((Data) -> Void)?
+  private var spoken = 0
 
   var isPlaying: Bool { playing }
   func start(onChunk: @escaping (Data) -> Void) throws {
@@ -162,9 +177,12 @@ final class FakeCallAudio: CallAudio {
     flushes += 1
     playing = false
   }
-  /// `count` chunks of 100 ms.
+  /// `count` chunks of 100 ms, each filled with its number so the stub can tell which arrived.
   func speak(_ count: Int) {
-    for _ in 0..<count { onChunk?(Data(count: 3_200)) }
+    for _ in 0..<count {
+      onChunk?(Data(repeating: UInt8(spoken % 256), count: 3_200))
+      spoken += 1
+    }
   }
 }
 
@@ -235,14 +253,20 @@ final class FakeCallAudio: CallAudio {
     await call.hangUp()
   }
 
-  /// A network that falls more than two seconds behind loses the oldest audio, not the newest.
+  /// A network that falls more than two seconds behind loses the oldest audio, not the newest. Of
+  /// forty chunks spoken at once, the first three are on their way at once, the last twenty (two
+  /// seconds) wait, and the seventeen between are dropped.
   @Test func dropsTheOldestAudioWhenTheNetworkFallsBehind() async throws {
     try await call.start()
     audio.speak(40)
     let callId = try #require(call.callId)
-    try await Task.sleep(for: .milliseconds(500))
-    let bytes = try await calls(callId)?["bytes"] as? Int ?? 0
-    #expect(bytes > 0 && bytes < 40 * 3_200)
+    try await wait { (try? await self.calls(callId))?["bytes"] as? Int ?? 0 >= 23 * 3_200 }
+    let uploads = try #require(try await calls(callId)?["uploads"] as? [[String: Any]])
+    let chunks = uploads
+      .sorted { $0["seq"] as? Int ?? 0 < $1["seq"] as? Int ?? 0 }
+      .flatMap { $0["runs"] as? [[Int]] ?? [] }
+    #expect(chunks.map { $0[0] } == [0, 1, 2] + Array(20..<40))
+    #expect(chunks.allSatisfy { $0[1] == 3_200 })
     await call.hangUp()
   }
 
@@ -275,6 +299,41 @@ final class FakeCallAudio: CallAudio {
     #expect(try await calls(callId)?["attaches"] as? Int == 2, "one reconnect")
     try await wait { (try? await self.calls(callId))?["closed"] as? Bool == true }
     #expect(try await calls(callId)?["closed"] as? Bool == true, "the call was ended at the gateway too")
+  }
+
+  /// The network goes away for a second and the stream breaks: the one reconnect waits for it
+  /// instead of failing at once, and the call goes on.
+  @Test func reconnectsOnceTheNetworkIsBack() async throws {
+    try await stub.scenario(["callScript": "drop"])
+    var ended: LiveCall.End?
+    call.onEnded = { ended = $0 }
+    try await call.start()
+    let callId = try #require(call.callId)
+    try await wait(6) { (try? await self.calls(callId))?["attaches"] as? Int == 2 }
+    #expect(try await calls(callId)?["attaches"] as? Int == 2)
+    try await Task.sleep(for: .seconds(1))
+    #expect(ended == nil, "the call goes on")
+    #expect(try await calls(callId)?["closed"] as? Bool == false)
+    await call.hangUp()
+  }
+
+  /// The user ends the call while the gateway is still creating it: once it exists it is ended
+  /// there, and neither the stream nor the microphone opens.
+  @Test func aHangUpWhileConnectingOpensNothing() async throws {
+    try await stub.scenario(["callDelayMs": 1_000])
+    var ended: LiveCall.End?
+    call.onEnded = { ended = $0 }
+    let starting = Task { try await call.start() }
+    try await Task.sleep(for: .milliseconds(200))
+    await call.hangUp()
+    try await starting.value
+    #expect(ended == .closed(reason: "hung_up"))
+    #expect(!audio.started, "the microphone never opened")
+    try await wait { (try? await self.stub.calls())?.first?["closed"] as? Bool == true }
+    let created = try #require(try await stub.calls().first)
+    #expect(created["closed"] as? Bool == true, "ended at the gateway")
+    #expect(created["attaches"] as? Int == 0, "no stream")
+    #expect(created["bytes"] as? Int == 0)
   }
 
   @Test func reportsWhyACallCannotStart() async throws {
