@@ -49,11 +49,6 @@ final class Link: PhoneChannel, @preconcurrency RelayEngine.Outbox {
     return ack
   }
 
-  func notify(_ message: WatchCore.LinkMessage) {
-    guard phoneReachable else { return }
-    _ = engine.handle(message.dictionary)
-  }
-
   func send(_ message: [String: Any], completion: @escaping (Bool) -> Void) {
     Task { @MainActor in
       self.delivered += 1

@@ -92,12 +92,14 @@ final class WatchUITests: XCTestCase {
     XCTAssertTrue(element(containing: "Migrate the billing tables").exists)
     save("inbox")
     let markAsRead = app.buttons["Mark as read"]
-    XCTAssertTrue(markAsRead.waitForExistence(timeout: 5))
+    reveal(markAsRead)
+    XCTAssertTrue(markAsRead.isHittable)
     markAsRead.tap()
     XCTAssertTrue(waitUntilGone(app.staticTexts["While you were away"], timeout: 10))
     XCTAssertTrue(try stubLog().contains { $0["method"] as? String == "DELETE" && $0["path"] as? String == "/v1/inbox" })
     // The cards: status, title, project and age.
-    XCTAssertTrue(element(containing: "Fix the login redirect").waitForExistence(timeout: 10))
+    reveal(element(containing: "Add a dark mode toggle to settings, Awaiting Input, in website"))
+    XCTAssertTrue(element(containing: "Fix the login redirect").exists)
     XCTAssertTrue(element(containing: "Add a dark mode toggle to settings, Awaiting Input, in website").exists)
     save("threads")
   }
@@ -181,6 +183,57 @@ final class WatchUITests: XCTestCase {
     save("phone-unreachable")
   }
 
+  // MARK: The live call (experimental)
+
+  /// The stub plays its script: the session starts, the user asks, a tool runs, the voice answers
+  /// and is cut off by a flush. The watch's sound is the simulator-only silent stand-in.
+  func test15LiveCall() throws {
+    try stub(reset: [:])
+    launch()
+    let threads = app.buttons["Threads"]
+    XCTAssertTrue(threads.waitForExistence(timeout: 20))
+    threads.tap()
+    XCTAssertTrue(app.staticTexts["While you were away"].waitForExistence(timeout: 10))
+    let live = app.buttons["Live call"]
+    reveal(live)
+    XCTAssertTrue(live.exists, "offered: the watch reaches the gateway")
+    live.tap()
+    let start = app.buttons["Start a call"]
+    XCTAssertTrue(start.waitForExistence(timeout: 10))
+    save("call-start")
+    start.tap()
+    XCTAssertTrue(element(containing: "Two threads are working").waitForExistence(timeout: 15), "the caption")
+    save("call-live")
+    XCTAssertTrue(app.staticTexts["Listening"].waitForExistence(timeout: 10), "standby after the script")
+    let mute = app.buttons["Mute"]
+    XCTAssertTrue(mute.exists)
+    mute.tap()
+    XCTAssertTrue(app.buttons["Unmute"].waitForExistence(timeout: 5))
+    let call = try XCTUnwrap(try control("GET", "__stub/calls") as? [[String: Any]]).last ?? [:]
+    XCTAssertEqual(call["muted"] as? Bool, true)
+    let seqs = (call["seqs"] as? [Int] ?? []).sorted()
+    XCTAssertFalse(seqs.isEmpty, "the microphone was sent")
+    XCTAssertEqual(seqs, Array(0..<seqs.count))
+    save("call-muted")
+    app.buttons["End the call"].tap()
+    XCTAssertTrue(app.buttons["Start a call"].waitForExistence(timeout: 20), "the call ended")
+    let ended = try XCTUnwrap(try control("GET", "__stub/calls") as? [[String: Any]]).last ?? [:]
+    XCTAssertEqual(ended["closed"] as? Bool, true)
+  }
+
+  /// Through the iPhone there is no call to offer.
+  func test16NoLiveCallThroughThePhone() throws {
+    try stub(reset: ["refuseWatch": true])
+    launch()
+    let threads = app.buttons["Threads"]
+    XCTAssertTrue(threads.waitForExistence(timeout: 20))
+    threads.tap()
+    XCTAssertTrue(app.staticTexts["While you were away"].waitForExistence(timeout: 20))
+    reveal(element(containing: "Update the onboarding docs, Failed"))
+    XCTAssertTrue(element(containing: "Update the onboarding docs, Failed").exists, "at the end of the list")
+    XCTAssertFalse(app.buttons["Live call"].exists)
+  }
+
   /// Every screen once, for screenshots at each watch size and text size. Run on a watch with no
   /// iPhone, given a pairing at launch (TEST_RUNNER_HARK_TOKEN, a token the stub accepts).
   func test20EveryScreen() throws {
@@ -209,7 +262,9 @@ final class WatchUITests: XCTestCase {
 
   private func launch(sample: String? = nil) {
     app.terminate()
-    var arguments = sample.flatMap { env[$0] }.map { ["-HarkSampleRecording", $0] } ?? []
+    // The live call's sound: silence up, nothing played aloud.
+    var arguments = ["-HarkCallAudio", "silence"]
+    arguments += sample.flatMap { env[$0] }.map { ["-HarkSampleRecording", $0] } ?? []
     if let token = env["HARK_TOKEN"], let base = env["HARK_BASE_URL"] {
       arguments += ["-HarkTestBaseUrl", base, "-HarkTestToken", token]
     }
@@ -249,6 +304,13 @@ final class WatchUITests: XCTestCase {
 
   private func element(containing text: String) -> XCUIElement {
     app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", text)).firstMatch
+  }
+
+  /// Lists load their rows as they scroll into view; the Digital Crown scrolls them.
+  private func reveal(_ element: XCUIElement) {
+    for _ in 0..<8 where !(element.exists && element.isHittable) {
+      XCUIDevice.shared.rotateDigitalCrown(delta: 0.6)
+    }
   }
 
   private func waitUntilGone(_ element: XCUIElement, timeout: TimeInterval) -> Bool {

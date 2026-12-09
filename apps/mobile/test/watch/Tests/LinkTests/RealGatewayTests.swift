@@ -151,5 +151,4 @@ private func recording() throws -> Data {
 @MainActor
 final class NoPhoneAtAll: PhoneChannel {
   func send(_ message: WatchCore.LinkMessage) async throws -> WatchCore.LinkAck { throw Problem.phoneUnreachable }
-  func notify(_ message: WatchCore.LinkMessage) {}
 }

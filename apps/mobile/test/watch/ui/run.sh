@@ -66,6 +66,7 @@ phone testPair
 watch messages test01TypedMessageDirect test02RecordedMessageDirect \
   test03TypedMessageThroughPhone test04LongRecordingThroughPhone
 watch threads test05ThreadsAndMarkAsRead
+watch call test15LiveCall test16NoLiveCallThroughThePhone
 watch problems test06NothingHeard test07SignInExpired test08NoOpenAIKey test09GatewayUnreachable
 
 xcrun simctl terminate "$IPHONE" dev.hark.voice || true

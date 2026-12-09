@@ -6,8 +6,6 @@ public protocol PhoneChannel: AnyObject {
   /// Sends one message and returns the iPhone's acknowledgement; throws
   /// `Problem.phoneUnreachable` when it does not get there.
   func send(_ message: LinkMessage) async throws -> LinkAck
-  /// Sends one message and does not wait.
-  func notify(_ message: LinkMessage)
 }
 
 /// Decides whether the watch talks to the gateway itself or through the iPhone: directly when

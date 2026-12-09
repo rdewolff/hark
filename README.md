@@ -263,7 +263,7 @@ xcodebuild -exportArchive -archivePath build/Hark.xcarchive -exportPath build/ex
 
 The iPhone app carries a watch app (watchOS 11 or later). Tap, speak, tap to send: the answer comes back as text and is spoken once. You can also type, dictate or scribble, see the threads, and clear what happened while you were away. There is nothing to set up on the watch: it takes the pairing from the iPhone app.
 
-A watch usually can't reach the gateway itself (there is no Tailscale for watchOS), so it sends through Hark on the iPhone, which answers without being opened, with the phone locked in a pocket. When the gateway's address does answer from the watch, it goes direct. [SPEC-WATCH.md](SPEC-WATCH.md) has the design and what has been verified.
+A watch usually can't reach the gateway itself (there is no Tailscale for watchOS), so it sends through Hark on the iPhone, which answers without being opened, with the phone locked in a pocket. When the gateway's address does answer from the watch, it goes direct, and a live call on the watch (experimental) is offered on its Threads screen. [SPEC-WATCH.md](SPEC-WATCH.md) has the design and what has been verified.
 
 The watch app is a third bundle identifier, `dev.hark.voice.watch`, with the same build number. The TestFlight recipe above is unchanged: the archive carries the watch app, and Xcode registers its identifier on the first export as it does the widget's. A signed device build needs `APPLE_TEAM_ID`, as for the widget.
 

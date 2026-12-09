@@ -40,22 +40,35 @@ final class PhoneLink: NSObject, PhoneChannel {
     }
   }
 
-  func notify(_ message: LinkMessage) {
-    let session = WCSession.default
-    guard session.activationState == .activated, session.isReachable else { return }
-    session.sendMessage(message.dictionary, replyHandler: nil, errorHandler: nil)
+  /// Activation done, so the last context, with the pairing, has been read.
+  func ready() async {
+    await activation()
   }
 
+  /// Waits at most 5 seconds: a session that never reports its activation fails its messages
+  /// instead of holding them.
   private func activation() async {
     guard !activated, WCSession.isSupported() else { return }
-    await withCheckedContinuation { waiting.append($0) }
+    await withCheckedContinuation { continuation in
+      waiting.append(continuation)
+      Task { @MainActor in
+        try? await Task.sleep(for: .seconds(5))
+        self.release()
+      }
+    }
+  }
+
+  private func release() {
+    let waiting = self.waiting
+    self.waiting = []
+    for continuation in waiting { continuation.resume() }
   }
 
   private func didActivate(context: [String: Any]) {
     activated = true
-    for continuation in waiting { continuation.resume() }
-    waiting = []
+    // The pairing first: what waited for activation needs it.
     if let pairing = LinkPairing.from(context: context) { onPairing?(pairing) }
+    release()
   }
 }
 

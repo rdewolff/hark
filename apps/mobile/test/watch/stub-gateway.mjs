@@ -273,7 +273,8 @@ function playScript(call) {
   const hub = (value) => write(call, json(0x03, value));
   if (!call.started) {
     call.started = true;
-    session({ type: "session.started" });
+    // As the gateway sends it: cut down to its ids.
+    session({ type: "session.started", event_id: "evt_1", session: { id: `live_${call.callId}` } });
     hub({ type: "call", callId: call.callId, state: "active" });
   }
   later(call, 300, () => {
@@ -302,7 +303,8 @@ function playScript(call) {
     session({ type: "session.output_transcript.delta", delta: " You're welcome." });
     for (let index = 0; index < 5; index++) write(call, frame(0x01, tone(index)));
   });
-  later(call, 4_000, () => session({ type: "session.paused" }));
+  // The gateway's own standby on a relay call (its events start with hark_).
+  later(call, 4_000, () => session({ type: "session.paused", event_id: "hark_1" }));
   call.keepalive = setInterval(() => {
     if (Date.now() - call.lastFrameAt >= 5_000) write(call, frame(0x05));
   }, 1_000);
@@ -367,6 +369,12 @@ async function callRoute(request, response, parts) {
   if (request.method === "POST" && action === "mute") {
     const { body } = await readBody(request, 1024);
     call.muted = JSON.parse(body.toString("utf8") || "{}").muted === true;
+    write(
+      call,
+      json(0x02, {
+        type: call.muted ? "session.input_audio.muted" : "session.input_audio.unmuted",
+      }),
+    );
     return send(response, 204);
   }
   if (request.method === "POST" && action === "text") {

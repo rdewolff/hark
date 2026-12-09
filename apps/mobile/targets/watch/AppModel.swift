@@ -54,6 +54,8 @@ final class AppModel {
   /// Whether Hark on the iPhone is paired: nil until the iPhone said.
   private(set) var paired: Bool?
   private(set) var refreshing = false
+  /// Asked for while one ran: the pairing may have changed under it.
+  private var refreshAgain = false
   private(set) var clearing = false
 
   let service: GatewayService
@@ -65,8 +67,9 @@ final class AppModel {
   var audience: Audience { service.audience }
   var setupNotice: String? { snapshot.flatMap(Wording.setupNotice) }
   var pairing: LinkPairing? { service.pairing }
-  /// The live call needs the gateway reachable from the watch itself.
-  var direct: Bool { service.chooser.known(for: service.pairing) == .direct }
+  /// The gateway answers from the watch itself, which the live call needs. Copied from the
+  /// chooser after each request, so the screens see it change.
+  private(set) var direct = false
 
   init() {
     let chooser = TransportChooser(probe: { await GatewayClient.health($0, timeout: 3) })
@@ -92,7 +95,11 @@ final class AppModel {
         pairingChanged(LinkPairing(baseUrl: baseUrl, token: token))
       }
     #endif
-    Task { await refresh() }
+    // The first state needs the pairing, which comes with the session's activation.
+    Task {
+      await link.ready()
+      await refresh()
+    }
   }
 
   func becameActive() {
@@ -102,9 +109,20 @@ final class AppModel {
   // MARK: State
 
   func refresh() async {
-    guard !refreshing else { return }
+    guard !refreshing else {
+      refreshAgain = true
+      return
+    }
     refreshing = true
-    defer { refreshing = false }
+    repeat {
+      refreshAgain = false
+      await refreshOnce()
+    } while refreshAgain
+    refreshing = false
+  }
+
+  private func refreshOnce() async {
+    defer { direct = service.chooser.known(for: service.pairing) == .direct }
     do {
       let snapshot = try await service.state()
       self.snapshot = snapshot
@@ -136,6 +154,7 @@ final class AppModel {
   private func pairingChanged(_ pairing: LinkPairing?) {
     let changed = pairing != service.pairing
     service.pairing = pairing
+    if changed { direct = false }
     if pairing == nil {
       unpaired()
     } else {

@@ -11,7 +11,6 @@ final class NoPhone: PhoneChannel {
     sent.append(message)
     throw Problem.phoneUnreachable
   }
-  func notify(_ message: LinkMessage) {}
 }
 
 /// The watch talking to the gateway itself, over HTTP, against the contract stub.

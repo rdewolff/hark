@@ -1,6 +1,7 @@
 import SwiftUI
 
-/// "While you were away" and the thread cards, with the words the phone and web apps use.
+/// "While you were away", the thread cards with the words the phone and web apps use, and the live
+/// call where the gateway answers from the watch.
 struct ThreadsView: View {
   @Environment(AppModel.self) private var model
 
@@ -43,6 +44,19 @@ struct ThreadsView: View {
         }
       } header: {
         Text("Threads")
+      }
+      // Last, and only where the gateway answers from the watch itself: a call cannot go through the iPhone.
+      if model.direct && model.snapshot?.voiceConfigured != false {
+        Section {
+          NavigationLink {
+            CallView()
+          } label: {
+            Label("Live call", systemImage: "phone.fill")
+          }
+          .accessibilityHint("Experimental: a live voice call with Hark")
+        } footer: {
+          Text("Experimental")
+        }
       }
     }
     .navigationTitle("Threads")
