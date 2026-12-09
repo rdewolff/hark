@@ -5,7 +5,7 @@ import { log } from "./log.ts";
 import { backendPrompt, livePrompt } from "./prompts.ts";
 import type { Config, Turn } from "./state.ts";
 import type { McpCallResult } from "./t3.ts";
-import { type BackendTool, type ToolPolicy, ToolRunner, truncate } from "./tools.ts";
+import { type BackendTool, CallGate, type ToolPolicy, ToolRunner, truncate } from "./tools.ts";
 import { TurnBuilder } from "./turns.ts";
 
 export type CallState = "connecting" | "active" | "standby" | "closing" | "closed";
@@ -148,7 +148,7 @@ export class CallSession {
       callTool: deps.callTool,
       // A yes counts only as a new user turn after the voice asked: never the tail of the request
       // that was refused, and never the model retrying on its own.
-      answeredSince: (at) => this.voiceTurnAt > at && this.userTurnAt > this.voiceTurnAt,
+      gate: new CallGate((at) => this.voiceTurnAt > at && this.userTurnAt > this.voiceTurnAt),
       onEndCall: () => this.later(this.timing.goodbyeMs, () => void this.close("ended_by_voice")),
       onActivity: deps.onToolActivity,
       onResult: deps.onToolResult,

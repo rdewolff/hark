@@ -18,6 +18,37 @@ function readBody(request: IncomingMessage): Promise<string> {
   });
 }
 
+function readBytes(request: IncomingMessage): Promise<Buffer> {
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = [];
+    request.on("data", (chunk: Buffer) => chunks.push(chunk));
+    request.on("end", () => resolve(Buffer.concat(chunks)));
+  });
+}
+
+export const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** What the fake speech endpoint returns: not real MP3, but bytes a test can recognise. */
+export const FAKE_MP3 = Buffer.from("ID3 fake mp3 audio");
+
+/** A Responses API output item calling a function. */
+export function functionCall(
+  name: string,
+  args: Record<string, unknown> = {},
+  callId = `call_${name}`,
+): Record<string, unknown> {
+  return { type: "function_call", call_id: callId, name, arguments: JSON.stringify(args) };
+}
+
+/** A Responses API output item with the model's reply. */
+export function message(text: string): Record<string, unknown> {
+  return {
+    type: "message",
+    role: "assistant",
+    content: [{ type: "output_text", text, annotations: [] }],
+  };
+}
+
 export async function waitFor<T>(
   check: () => T | undefined | false,
   timeoutMs = 3_000,
@@ -32,7 +63,8 @@ export async function waitFor<T>(
 }
 
 // ---------------------------------------------------------------------------
-// OpenAI: POST /v1/live/sessions and the sideband WebSocket.
+// OpenAI: POST /v1/live/sessions and the sideband WebSocket; for turns, POST /v1/responses,
+// /v1/audio/transcriptions and /v1/audio/speech.
 
 export interface FakeOpenAI {
   baseUrl: string;
@@ -41,6 +73,28 @@ export interface FakeOpenAI {
     body: Record<string, unknown>;
     headers: IncomingMessage["headers"];
   }>;
+  /** Every Responses request, in order, recorded when it arrives. */
+  responses: Array<{ body: Record<string, any>; headers: IncomingMessage["headers"] }>;
+  /** Answers a Responses request with its output items; the fake adds the id (`resp_<n>`). */
+  respond: (
+    body: Record<string, any>,
+  ) =>
+    | { output: Array<Record<string, unknown>> }
+    | Promise<{ output: Array<Record<string, unknown>> }>;
+  responsesStatus: number;
+  transcriptions: Array<{
+    model: string;
+    responseFormat: string | null;
+    fileName: string;
+    fileType: string;
+    bytes: number;
+    headers: IncomingMessage["headers"];
+  }>;
+  /** What every recording says. */
+  transcript: string;
+  transcriptionStatus: number;
+  speech: Array<{ body: Record<string, unknown>; headers: IncomingMessage["headers"] }>;
+  speechStatus: number;
   /** Every event the gateway sent on any sideband, in order. */
   received: Array<Record<string, unknown>>;
   attachCount: () => number;
@@ -62,6 +116,14 @@ export async function startFakeOpenAI(): Promise<FakeOpenAI> {
   const fake: FakeOpenAI = {
     baseUrl: "",
     sessions: [],
+    responses: [],
+    respond: () => ({ output: [message("OK.")] }),
+    responsesStatus: 200,
+    transcriptions: [],
+    transcript: "What's running?",
+    transcriptionStatus: 200,
+    speech: [],
+    speechStatus: 200,
     received: [],
     attachCount: () => attaches,
     emit: (event) => socket?.send(JSON.stringify(event)),
@@ -75,7 +137,75 @@ export async function startFakeOpenAI(): Promise<FakeOpenAI> {
       await new Promise((resolve) => server.close(resolve));
     },
   };
+  const fail = (response: ServerResponse, status: number) =>
+    response
+      .writeHead(status, { "content-type": "application/json" })
+      .end(JSON.stringify({ error: { message: `failed with ${status}` } }));
   const server = createServer(async (request: IncomingMessage, response: ServerResponse) => {
+    if (
+      request.method === "POST" &&
+      request.url?.startsWith("/v1/") &&
+      request.url !== "/v1/live/sessions"
+    ) {
+      if (request.headers.authorization !== "Bearer sk-test") {
+        await readBytes(request);
+        fail(response, 401);
+        return;
+      }
+    }
+    if (request.method === "POST" && request.url === "/v1/responses") {
+      const body = JSON.parse(await readBody(request)) as Record<string, any>;
+      fake.responses.push({ body, headers: request.headers });
+      const index = fake.responses.length;
+      if (fake.responsesStatus !== 200) {
+        fail(response, fake.responsesStatus);
+        return;
+      }
+      const { output } = await fake.respond(body);
+      response
+        .writeHead(200, { "content-type": "application/json" })
+        .end(
+          JSON.stringify({ id: `resp_${index}`, object: "response", status: "completed", output }),
+        );
+      return;
+    }
+    if (request.method === "POST" && request.url === "/v1/audio/transcriptions") {
+      // Parsed the way fetch parses multipart, so the file arrives as OpenAI would see it.
+      const form = await new Request("http://fake/", {
+        method: "POST",
+        headers: { "content-type": request.headers["content-type"] ?? "" },
+        body: new Uint8Array(await readBytes(request)),
+      }).formData();
+      const file = form.get("file") as File;
+      fake.transcriptions.push({
+        model: String(form.get("model")),
+        responseFormat: form.get("response_format") as string | null,
+        fileName: file.name,
+        fileType: file.type,
+        bytes: file.size,
+        headers: request.headers,
+      });
+      if (fake.transcriptionStatus !== 200) {
+        fail(response, fake.transcriptionStatus);
+        return;
+      }
+      response
+        .writeHead(200, { "content-type": "application/json" })
+        .end(JSON.stringify({ text: fake.transcript, usage: { type: "duration", seconds: 2 } }));
+      return;
+    }
+    if (request.method === "POST" && request.url === "/v1/audio/speech") {
+      fake.speech.push({
+        body: JSON.parse(await readBody(request)) as Record<string, unknown>,
+        headers: request.headers,
+      });
+      if (fake.speechStatus !== 200) {
+        fail(response, fake.speechStatus);
+        return;
+      }
+      response.writeHead(200, { "content-type": "audio/mpeg" }).end(FAKE_MP3);
+      return;
+    }
     const model = /^\/v1\/models\/([^/]+)$/.exec(request.url ?? "");
     if (request.method === "GET" && model) {
       const status = request.headers.authorization !== "Bearer sk-test" ? 401 : fake.modelStatus;

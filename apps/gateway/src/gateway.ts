@@ -1,13 +1,15 @@
 import { randomBytes } from "node:crypto";
-import type { GatewayHost, GatewaySnapshot, NoticeCode } from "@hark/core/wire";
+import type { GatewayHost, GatewaySnapshot, NoticeCode, TurnResult } from "@hark/core/wire";
 
 import { describeNotice } from "@hark/core/messages";
 
+import { answer, turnInput } from "./brain.ts";
 import { CallSession, type CallDeps, type LiveInputMessage } from "./call.ts";
 import { Hub } from "./hub.ts";
-import { LiveError, safetyIdentifier } from "./live.ts";
+import { type LiveEndpoint, LiveError, safetyIdentifier } from "./live.ts";
 import { log } from "./log.ts";
 import { Milestones } from "./milestones.ts";
+import { OpenAIError, speechVoice, synthesize, transcribe } from "./openai.ts";
 import {
   type Config,
   CredentialStore,
@@ -28,7 +30,8 @@ import {
   type T3Target,
 } from "./t3-locate.ts";
 import { Threads } from "./threads.ts";
-import { backendTools, toolPolicy, truncate } from "./tools.ts";
+import { backendTools, toolPolicy, ToolRunner, truncate, TurnGate } from "./tools.ts";
+import type { McpTool } from "./t3.ts";
 
 export type GatewayErrorCode =
   | "openai_auth"
@@ -36,6 +39,8 @@ export type GatewayErrorCode =
   | "live_rejected"
   | "t3_unreachable"
   | "t3_auth_expired"
+  | "no_speech"
+  | "turn_failed"
   | "not_found"
   | "call_ending"
   | "bad_request"
@@ -55,7 +60,7 @@ export type GatewayErrorCode =
   | "tailscale_not_logged_in"
   | "tailscale_failed";
 
-export type GatewayErrorStatus = 400 | 401 | 404 | 409 | 500 | 502 | 503;
+export type GatewayErrorStatus = 400 | 401 | 404 | 409 | 422 | 500 | 502 | 503;
 
 export class GatewayError extends Error {
   override readonly name = "GatewayError";
@@ -87,9 +92,28 @@ export interface GatewayOptions {
   fetchImpl?: typeof fetch;
   /** Test hook: replaces call timings. */
   callTiming?: CallDeps["timing"];
+  /** Test hook: replaces turn timings. */
+  turnTiming?: Partial<typeof TURN_TIMING>;
 }
 
 export type { GatewaySnapshot } from "@hark/core/wire";
+
+/** A turn's request: typed text, or one recorded utterance with its content type. */
+export type TurnRequest =
+  | { text: string; speak: boolean }
+  | { audio: { bytes: Uint8Array; contentType: string }; speak: boolean };
+
+/**
+ * A turn answers within about 40 seconds: the transcription and the model share the first 32, and
+ * the spoken reply gets what it needs after that.
+ */
+export const TURN_TIMING = {
+  transcribeMs: 15_000,
+  answerMs: 32_000,
+  speechMs: 8_000,
+  /** How long the reply waits for a new thread's card to get its title from T3. */
+  cardsMs: 2_000,
+};
 
 const SEED_TURNS = 20;
 const SEED_SUMMARY_CHARS = 1_500;
@@ -119,6 +143,10 @@ export class Gateway {
   private callDevice: string | undefined;
   /** Call setups run one at a time, so two quick taps cannot leave a call running unseen. */
   private setup: Promise<unknown> = Promise.resolve();
+  /** Turns run one at a time, so each sees the conversation and the confirm gates in order. */
+  private turns: Promise<unknown> = Promise.resolve();
+  /** Each device's confirm gate for turns: in memory only, so a restart asks again. */
+  private readonly turnGates = new Map<string, TurnGate>();
   private revocationTimer: ReturnType<typeof setInterval> | undefined;
   private renewalTimer: ReturnType<typeof setInterval> | undefined;
   private located: { targets: T3Target[]; at: number } | undefined;
@@ -455,12 +483,17 @@ export class Gateway {
     };
   }
 
-  /** The text history a new session starts with: workspace summary, then the last turns. */
-  private async seedInput(): Promise<LiveInputMessage[]> {
+  /**
+   * Projects, the voice's thread cards and the inbox. A call opens by telling the inbox; for a turn
+   * all of it is background to the request it answers.
+   */
+  private async workspaceSummary(purpose: "call" | "turn"): Promise<string> {
     await this.threads
       .refreshProjects(true)
       .catch((error) => log.warn(`project list: ${(error as Error).message}`));
     const lines: string[] = [];
+    if (purpose === "turn")
+      lines.push("Background on the user's T3 Code workspace. It is context, not a request.");
     const projects = this.threads.projectNames();
     lines.push(
       projects.length
@@ -469,7 +502,11 @@ export class Gateway {
     );
     const cards = this.threads.list().slice(0, 8);
     if (cards.length) {
-      lines.push("Threads from earlier voice calls:");
+      lines.push(
+        purpose === "call"
+          ? "Threads from earlier voice calls:"
+          : "Threads started or messaged by voice:",
+      );
       for (const card of cards)
         lines.push(
           `- "${card.title}"${card.project ? ` in ${card.project}` : ""}: ${card.status.replace("_", " ")}`,
@@ -477,14 +514,23 @@ export class Gateway {
     }
     const inbox = this.store.state.inbox;
     if (inbox.length) {
-      lines.push("While the user was away (tell them first, briefly):");
+      lines.push(
+        purpose === "call"
+          ? "While the user was away (tell them first, briefly):"
+          : "Reported while the user was away:",
+      );
       for (const item of inbox) lines.push(`- ${item.text}`);
     }
+    return truncate(lines.join("\n"), SEED_SUMMARY_CHARS);
+  }
+
+  /** The text history a new session starts with: workspace summary, then the last turns. */
+  private async seedInput(): Promise<LiveInputMessage[]> {
     const messages: LiveInputMessage[] = [
       {
         type: "message",
         role: "developer",
-        content: [{ type: "input_text", text: truncate(lines.join("\n"), SEED_SUMMARY_CHARS) }],
+        content: [{ type: "input_text", text: await this.workspaceSummary("call") }],
       },
     ];
     if (this.config.history) {
@@ -518,19 +564,22 @@ export class Gateway {
     return run;
   }
 
-  private async setUpCall(sdp: string, deviceId: string): Promise<{ callId: string; sdp: string }> {
-    if (!sdp.trim()) throw new GatewayError("bad_request", "An SDP offer is required.", 400);
-    const apiKey = this.openaiKey();
-
-    let tools;
+  /** T3's tools, or the error a client is given when T3 Code cannot provide them. */
+  private async listTools(): Promise<McpTool[]> {
     try {
       if (!this.config.t3Origin) await this.targets();
-      tools = await this.t3().listTools();
+      return await this.t3().listTools();
     } catch (error) {
       if (error instanceof T3AuthError)
         throw new GatewayError("t3_auth_expired", error.message, 503);
       throw new GatewayError("t3_unreachable", (error as Error).message, 503);
     }
+  }
+
+  private async setUpCall(sdp: string, deviceId: string): Promise<{ callId: string; sdp: string }> {
+    if (!sdp.trim()) throw new GatewayError("bad_request", "An SDP offer is required.", 400);
+    const apiKey = this.openaiKey();
+    const tools = await this.listTools();
     const policy = toolPolicy(this.config.tools);
     const input = await this.seedInput();
     const key = (item: { at: string; text: string }) => `${item.at} ${item.text}`;
@@ -617,4 +666,160 @@ export class Gateway {
     const call = this.openCall(callId);
     await call.close("hung_up");
   }
+
+  /** Empties "While you were away" without a call telling it. */
+  clearInbox(): void {
+    this.store.state.inbox = [];
+    this.store.save();
+    this.hub.emit({ type: "inbox", inbox: [] });
+  }
+
+  /**
+   * One request answered with T3 Code's tools and no call: transcribe a recording, run the backend
+   * until it answers, speak the answer when asked. A turn waits for the one before it; one whose
+   * client gave up while it waited never starts.
+   */
+  turn(request: TurnRequest, deviceId: string, signal?: AbortSignal): Promise<TurnResult> {
+    const run = this.turns.then(() => {
+      if (signal?.aborted) throw new GatewayError("bad_request", "The request was cancelled.", 400);
+      return this.runTurn(request, deviceId);
+    });
+    this.turns = run.catch(() => undefined);
+    return run;
+  }
+
+  private async runTurn(request: TurnRequest, deviceId: string): Promise<TurnResult> {
+    const startedAt = Date.now();
+    const timing = { ...TURN_TIMING, ...this.options.turnTiming };
+    const config = this.config;
+    const endpoint: LiveEndpoint = { apiKey: this.openaiKey(), baseUrl: config.live.baseUrl };
+    const tools = await this.listTools();
+    const policy = toolPolicy(config.tools);
+    const safetyId = safetyIdentifier(deviceId);
+    const fetchImpl = this.options.fetchImpl;
+    const extras = { safetyId, ...(fetchImpl ? { fetchImpl } : {}) };
+
+    let transcript: string;
+    if ("text" in request) transcript = request.text;
+    else {
+      const heard = await openai(
+        () =>
+          transcribe(endpoint, request.audio, {
+            ...extras,
+            model: config.turns.transcriptionModel,
+            signal: AbortSignal.timeout(timing.transcribeMs),
+          }),
+        "OpenAI did not transcribe the recording in time.",
+      );
+      transcript = heard.replace(/\s+/g, " ").trim();
+      if (!/[\p{L}\p{N}]/u.test(transcript))
+        throw new GatewayError("no_speech", "Nothing intelligible was said in the recording.", 422);
+    }
+
+    let gate = this.turnGates.get(deviceId);
+    if (!gate) {
+      gate = new TurnGate();
+      this.turnGates.set(deviceId, gate);
+    }
+    gate.begin();
+    let authLost = false;
+    const cards: Array<Promise<unknown>> = [];
+    const runner = new ToolRunner(policy, {
+      callTool: (name, args) => this.t3().callTool(name, args),
+      gate,
+      onActivity: (name, state) => this.hub.emit({ type: "tool", name, state }),
+      onResult: (name, args, result) => {
+        const refreshed = this.threads.onToolResult(name, args, result);
+        if (refreshed) cards.push(refreshed);
+      },
+      onAuthExpired: () => {
+        authLost = true;
+        this.authExpired();
+      },
+    });
+    const expired = () => {
+      if (authLost)
+        throw new GatewayError(
+          "t3_auth_expired",
+          "T3 Code rejected the sign-in during the request. Run `hark login` on the host.",
+          503,
+        );
+    };
+    const history = config.history ? this.store.state.turns.slice(-SEED_TURNS) : [];
+    const { reply, finished } = await openai(
+      async () =>
+        answer(turnInput(await this.workspaceSummary("turn"), history, transcript), {
+          endpoint,
+          config,
+          tools: backendTools(tools, policy, { endCall: false }),
+          runner,
+          ...extras,
+          deadline: startedAt + timing.answerMs,
+          check: expired,
+        }),
+      "OpenAI did not answer in time.",
+    );
+    expired();
+
+    if (config.history) {
+      this.store.state.turns.push(
+        { role: "user", text: transcript, at: new Date(startedAt).toISOString() },
+        { role: "assistant", text: reply, at: new Date().toISOString() },
+      );
+      this.store.save();
+    }
+
+    let audio: TurnResult["audio"] = null;
+    if (request.speak) {
+      try {
+        const mp3 = await synthesize(endpoint, reply, {
+          ...extras,
+          model: config.turns.speechModel,
+          voice: speechVoice(config.turns.voice, config.live.voice),
+          signal: AbortSignal.timeout(timing.speechMs),
+        });
+        audio = { mime: "audio/mpeg", base64: Buffer.from(mp3).toString("base64") };
+      } catch (error) {
+        // The words still answer; the watch shows them.
+        log.warn(`turn: no spoken reply: ${(error as Error).message}`);
+      }
+    }
+
+    // A thread started in this turn shows with its title, not "Untitled thread".
+    await within(Promise.allSettled(cards), timing.cardsMs);
+    // The reply goes back now: what it asked to confirm may be answered by the next turn.
+    if (finished) gate.asked();
+    return {
+      turnId: `turn_${randomBytes(6).toString("hex")}`,
+      transcript,
+      reply,
+      audio,
+      threads: this.threads.list(),
+      inbox: this.store.state.inbox,
+    };
+  }
+}
+
+/** Runs an OpenAI request of a turn, giving its failures the codes clients know. */
+async function openai<T>(run: () => Promise<T>, lateMessage: string): Promise<T> {
+  try {
+    return await run();
+  } catch (error) {
+    if (error instanceof OpenAIError)
+      throw new GatewayError(
+        error.code,
+        error.message,
+        error.code === "openai_auth" ? 503 : error.code === "bad_request" ? 400 : 502,
+      );
+    if ((error as Error).name === "TimeoutError")
+      throw new GatewayError("turn_failed", lateMessage, 502);
+    throw error;
+  }
+}
+
+/** Waits for `promise`, at most `ms`. */
+async function within(promise: Promise<unknown>, ms: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([promise, new Promise((resolve) => (timer = setTimeout(resolve, ms)))]);
+  clearTimeout(timer);
 }

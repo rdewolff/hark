@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { T3AuthError } from "../src/t3.ts";
 import {
   backendTools,
+  CallGate,
   canonicalArgs,
   DEFAULT_DIRECT,
   formatResult,
@@ -12,6 +13,8 @@ import {
   ToolRunner,
   toolPolicy,
   truncate,
+  TURN_REFUSAL_TTL_MS,
+  TurnGate,
 } from "../src/tools.ts";
 import { SAMPLE_TOOLS, textResult } from "./fakes.ts";
 
@@ -44,6 +47,14 @@ describe("backendTools", () => {
     expect(byName.has("preview_open")).toBe(false);
     expect(byName.get("pull_request_list")?.parameters).toEqual({ type: "object", properties: {} });
     expect(byName.get("end_call")?.defer_loading).toBeUndefined();
+  });
+
+  it("leaves end_call out for turns", () => {
+    const names = backendTools(SAMPLE_TOOLS, policy, { endCall: false }).flatMap((tool) =>
+      tool.type === "function" ? [tool.name] : [],
+    );
+    expect(names).not.toContain("end_call");
+    expect(names).toContain("t3_thread_launch");
   });
 
   it("omits tool search when nothing is deferred", () => {
@@ -118,12 +129,14 @@ describe("ToolRunner", () => {
     let userTurnAt = 0;
     const deps = {
       callTool: vi.fn(async () => textResult({ deleted: true })),
-      answeredSince: (at: number) => voiceTurnAt > at && userTurnAt > voiceTurnAt,
+      gate: new CallGate(
+        (at: number) => voiceTurnAt > at && userTurnAt > voiceTurnAt,
+        () => now,
+      ),
       onEndCall: vi.fn(),
       onActivity: vi.fn(),
       onResult: vi.fn(),
       onAuthExpired: vi.fn(),
-      now: () => now,
       ...overrides,
     };
     return {
@@ -187,6 +200,13 @@ describe("ToolRunner", () => {
     expect(deps.callTool).not.toHaveBeenCalled();
   });
 
+  it("refuses end_call when there is no call to end", async () => {
+    const { runner: r } = runner({ onEndCall: undefined });
+    expect(JSON.parse(await r.run({ callId: "e", name: "end_call", arguments: "{}" }))).toEqual({
+      error: "There is no call to end.",
+    });
+  });
+
   it("reports activity, results and auth failures", async () => {
     const failing = runner({
       callTool: vi.fn(async () => Promise.reject(new T3AuthError("expired"))),
@@ -210,5 +230,53 @@ describe("ToolRunner", () => {
       { allProjects: true },
       expect.anything(),
     );
+  });
+});
+
+describe("TurnGate", () => {
+  const key = "t3_project_delete {}";
+  function gate() {
+    let now = 0;
+    return { gate: new TurnGate(() => now), advance: (ms: number) => (now += ms) };
+  }
+
+  it("passes a call refused in an earlier turn whose reply asked", () => {
+    const { gate: g } = gate();
+    g.begin();
+    expect(g.confirmed(key)).toBe(false);
+    g.refused(key);
+    g.asked();
+    g.begin();
+    expect(g.confirmed(key)).toBe(true);
+    // The yes is used up.
+    expect(g.confirmed(key)).toBe(false);
+  });
+
+  it("never passes inside the turn that refused, even after a retry", () => {
+    const { gate: g } = gate();
+    g.begin();
+    g.refused(key);
+    expect(g.confirmed(key)).toBe(false);
+    g.refused(key);
+    g.asked();
+    expect(g.confirmed(key)).toBe(false);
+  });
+
+  it("does not count a turn whose reply never asked", () => {
+    const { gate: g } = gate();
+    g.begin();
+    g.refused(key);
+    g.begin();
+    expect(g.confirmed(key)).toBe(false);
+  });
+
+  it("forgets a refusal after a few minutes", () => {
+    const { gate: g, advance } = gate();
+    g.begin();
+    g.refused(key);
+    g.asked();
+    advance(TURN_REFUSAL_TTL_MS + 1);
+    g.begin();
+    expect(g.confirmed(key)).toBe(false);
   });
 });

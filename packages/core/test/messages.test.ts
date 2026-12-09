@@ -42,6 +42,17 @@ describe("wording by audience", () => {
     expect(describeError(new Error("plain"), "app")).toBe("plain");
   });
 
+  it("words a turn's failures the same for everyone", () => {
+    for (const audience of ["cli", "app", "app-remote"] as const) {
+      expect(describeError(new HarkError("no_speech", "x", 422), audience)).toBe(
+        "Hark didn't hear anything in that recording. Try again.",
+      );
+      expect(describeError(new HarkError("turn_failed", "x", 502), audience)).toBe(
+        "OpenAI couldn't answer that request. Try again in a moment.",
+      );
+    }
+  });
+
   it("words coded notices, and falls back to the sent text", () => {
     expect(describeNotice("t3_auth_expired", "cli", "sent")).toBe("sent");
     expect(describeNotice("t3_auth_expired", "app", "sent")).toBe(

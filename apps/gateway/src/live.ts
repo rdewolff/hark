@@ -84,7 +84,8 @@ export async function createSession(
   return { sessionId: body.session.id, sdp: body.transport.sdp };
 }
 
-async function errorDetail(response: Response): Promise<string> {
+/** OpenAI's error message from a failed response, or the start of its body. */
+export async function errorDetail(response: Response): Promise<string> {
   const text = await response.text().catch(() => "");
   try {
     const parsed = JSON.parse(text) as { error?: { message?: string } };

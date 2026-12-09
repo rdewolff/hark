@@ -74,6 +74,15 @@ export const ConfigSchema = z.object({
       serviceTier: z.enum(["auto", "default", "flex", "priority"]).default("auto"),
     })
     .default({ model: "gpt-6-luna", reasoningEffort: "low", serviceTier: "auto" }),
+  /** Requests answered without a call (`POST /v1/turns`): how a recording is heard and the reply said. */
+  turns: z
+    .object({
+      transcriptionModel: z.string().min(1).default("gpt-transcribe"),
+      speechModel: z.string().min(1).default("gpt-4o-mini-tts"),
+      /** `null`: the Live voice when the speech model has it, else marin. */
+      voice: z.string().min(1).nullable().default(null),
+    })
+    .default({ transcriptionModel: "gpt-transcribe", speechModel: "gpt-4o-mini-tts", voice: null }),
   announce: z.enum(["mine", "all"]).default("mine"),
   limits: z
     .object({

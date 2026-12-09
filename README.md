@@ -217,12 +217,15 @@ Hark can't approve permission prompts: T3 Code doesn't let outside agents do tha
 | `live.model`, `live.voice`                      | `"gpt-live-1.1"`, `"marin"` | GPT-Live model and voice.                                                                      |
 | `live.idleTimeoutS`                             | `30`                        | Seconds of silence before the session drops to the cheaper standby rate.                       |
 | `backend.model`, `backend.reasoningEffort`      | `"gpt-6-luna"`, `"low"`     | The model that operates T3 Code.                                                               |
+| `turns.transcriptionModel`                      | `"gpt-transcribe"`          | Transcribes a request recorded on a watch, which is answered without a call.                   |
+| `turns.speechModel`                             | `"gpt-4o-mini-tts"`         | Reads the answer to such a request aloud. OpenAI ends its models on 6 January 2027.            |
+| `turns.voice`                                   | `null`                      | Voice of that answer. `null`: `live.voice` if the speech model has it, else `"marin"`.         |
 | `announce`                                      | `"mine"`                    | `"mine"`: threads started or messaged by voice. `"all"`: every top-level thread.               |
 | `limits.maxCallMinutes`                         | `60`                        | Hang up after this long.                                                                       |
 | `limits.standbyCloseMinutes`                    | `10`                        | Hang up after this long in standby with no thread running.                                     |
 | `instructions.live`, `instructions.backend`     | `null`                      | Text added to the built-in prompts, for example a language.                                    |
 | `tools.direct`, `tools.hidden`, `tools.confirm` | built-in lists              | Replace which T3 tools load up front, which are never offered, and which need a spoken yes.    |
-| `history`                                       | `true`                      | Keep the last 40 conversation turns for the next call. `hark serve --no-history` turns it off. |
+| `history`                                       | `true`                      | Keep the last 40 conversation turns for the next call or request. `--no-history` turns it off. |
 | `t3Home`                                        | `T3CODE_HOME` or `~/.t3`    | T3 Code's data folder, for an app that doesn't see your shell's variables.                     |
 | `t3Target`                                      | `null`                      | Which T3 Code voice controls: `null` for this computer's, `"wsl:<distro>"` for one in WSL.     |
 | `t3AutoRenew`                                   | `true`                      | Renew the T3 Code sign-in before it ends, at the same access level.                            |
@@ -261,7 +264,8 @@ xcodebuild -exportArchive -archivePath build/Hark.xcarchive -exportPath build/ex
 
 ## Privacy and security
 
-- Your audio goes from your device straight to OpenAI, under your API account and OpenAI's terms. It does not pass through the gateway.
+- On a call from the browser or the phone app, your audio goes from your device straight to OpenAI, under your API account and OpenAI's terms. It does not pass through the gateway.
+- A request recorded on a watch is different: the recording passes through the gateway, in memory, on its way to OpenAI's transcription, and its spoken answer comes back the same way. The gateway never writes audio to disk or logs it.
 - The OpenAI key and the T3 sign-in stay on the gateway machine. The desktop app seals them with the system keychain (macOS) or DPAPI (Windows) in `~/.hark/vault.json`; the command line keeps them in `~/.hark/credentials.json` (mode 600). Devices hold only their own token, stored hashed on the gateway.
 - The gateway listens on localhost by default and refuses cross-site requests. Don't expose it to the internet: a device token would be the only thing protecting T3 Code.
 - `~/.hark/state.json` keeps the last 40 turns of conversation, the thread cards and call durations.

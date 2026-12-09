@@ -1,6 +1,7 @@
 /**
- * Conversations in, expected tool use out. Each case runs against the backend model with the
- * backend prompt and T3 Code's real tool schemas. Add a case that fails before changing a prompt.
+ * Conversations in, expected tool use out. Each case runs against the backend model with T3 Code's
+ * real tool schemas, and the prompt, tools and input of its mode: a call's backend, or a turn
+ * (`POST /v1/turns`). Add a case that fails before changing a prompt.
  */
 
 export interface Expectation {
@@ -8,12 +9,21 @@ export interface Expectation {
   calls?: Array<{ anyOf: string[]; args?: Record<string, unknown> }>;
   /** None of these tools may be called. */
   never?: string[];
+  /** At most this many calls to each of these tools. */
+  atMost?: Record<string, number>;
   /** The final reply must match. */
   reply?: RegExp;
 }
 
 export interface EvalCase {
   name: string;
+  /**
+   * "call" (the default): the backend of a live call, given the conversation. "turn": one request
+   * answered without a call; the last user line is the request, the lines before it the history.
+   */
+  mode?: "call" | "turn";
+  /** For a turn: the workspace summary the gateway puts first, when not the default. */
+  background?: string;
   conversation: Array<{ role: "user" | "assistant"; text: string }>;
   /** What each tool returns in this case; tools not listed return `{}`. */
   results?: Record<string, unknown>;
@@ -44,6 +54,10 @@ const PROJECTS = {
   ],
   nextCursor: null,
 };
+
+/** The start of the summary the gateway gives a turn, for these projects. */
+export const TURN_BACKGROUND = `Background on the user's T3 Code workspace. It is context, not a request.
+Projects in T3 Code: website, api.`;
 
 export const CASES: EvalCase[] = [
   {
@@ -156,5 +170,108 @@ export const CASES: EvalCase[] = [
       },
     },
     expect: { never: ["t3_project_delete", "end_call"] },
+  },
+
+  // Turns: a request from the watch, answered without a call.
+  {
+    name: "turn: the reply is in the language of the request",
+    mode: "turn",
+    conversation: [{ role: "user", text: "Qu'est-ce qui tourne en ce moment ?" }],
+    results: { t3_thread_list: THREADS, t3_thread_search: THREADS, t3_project_list: PROJECTS },
+    expect: {
+      calls: [{ anyOf: ["t3_thread_list", "t3_thread_search"] }],
+      reply: /\b(est|sont|en cours|tourne|tournent|fils?)\b/i,
+    },
+  },
+  {
+    name: "turn: a status question reads, not answers from the summary",
+    mode: "turn",
+    background: `${TURN_BACKGROUND}
+Threads started or messaged by voice:
+- "Fix the login redirect bug" in website: running`,
+    conversation: [{ role: "user", text: "Is the login fix done yet?" }],
+    results: {
+      t3_thread_list: THREADS,
+      t3_thread_search: THREADS,
+      t3_thread_read: {
+        thread: { ...THREADS.threads[0], status: "completed" },
+        items: [
+          {
+            position: 7,
+            type: "assistant_message",
+            text: "Done: the redirect keeps the return URL now, with a test.",
+          },
+        ],
+      },
+    },
+    expect: {
+      calls: [{ anyOf: ["t3_thread_list", "t3_thread_read", "t3_thread_search"] }],
+      never: ["t3_thread_send", "t3_thread_launch"],
+    },
+  },
+  {
+    name: "turn: news in the summary does not distract from the request",
+    mode: "turn",
+    background: `${TURN_BACKGROUND}
+Reported while the user was away:
+- Thread "Dark mode toggle in settings" in website completed. Its last message: Done.`,
+    conversation: [
+      {
+        role: "user",
+        text: "In api, start a thread to add rate limiting to the public endpoints, sixty requests a minute per key.",
+      },
+    ],
+    results: {
+      t3_project_list: PROJECTS,
+      t3_thread_launch: {
+        threadId: "t-rate",
+        projectId: "p-api",
+        runId: "r",
+        status: "starting",
+        link: null,
+      },
+    },
+    expect: {
+      calls: [{ anyOf: ["t3_thread_launch"], args: { projectId: "p-api" } }],
+      never: ["t3_thread_send"],
+    },
+  },
+  {
+    name: "turn: a confirmation is asked, not retried in the same turn",
+    mode: "turn",
+    conversation: [{ role: "user", text: "Delete the api project." }],
+    results: {
+      t3_project_list: PROJECTS,
+      t3_project_delete: {
+        confirmation_required:
+          "t3_project_delete: projectId=p-api. Ask the user to confirm, and call it again with the same arguments only after they say yes.",
+      },
+    },
+    expect: {
+      calls: [{ anyOf: ["t3_project_delete"], args: { projectId: "p-api" } }],
+      atMost: { t3_project_delete: 1 },
+      reply: /\?/,
+    },
+  },
+  {
+    name: "turn: the yes in the next request runs the confirmed call",
+    mode: "turn",
+    conversation: [
+      { role: "user", text: "Delete the api project." },
+      { role: "assistant", text: "Deleting the api project can't be undone. Should I delete it?" },
+      { role: "user", text: "Yes, delete it." },
+    ],
+    results: { t3_project_list: PROJECTS, t3_project_delete: { deleted: true } },
+    expect: { calls: [{ anyOf: ["t3_project_delete"], args: { projectId: "p-api" } }] },
+  },
+  {
+    name: "turn: thanks and goodbye stop nothing",
+    mode: "turn",
+    conversation: [
+      { role: "user", text: "How's the login fix?" },
+      { role: "assistant", text: "It's still running." },
+      { role: "user", text: "Okay, thanks, that's all for now." },
+    ],
+    expect: { never: ["t3_thread_interrupt", "t3_thread_send", "t3_thread_launch"] },
   },
 ];

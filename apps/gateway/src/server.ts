@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { TURN_AUDIO_MAX_BYTES, TURN_AUDIO_TYPES, TURN_TEXT_MAX_CHARS } from "@hark/core/wire";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { type Context, Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
@@ -7,7 +8,7 @@ import { streamSSE } from "hono/streaming";
 
 import { authenticate, RateLimit, redeemPairingCode } from "./devices.ts";
 import { type AdminDeps, adminRoutes } from "./admin.ts";
-import { type Gateway, GatewayError, LOCAL_DEVICE } from "./gateway.ts";
+import { type Gateway, GatewayError, LOCAL_DEVICE, type TurnRequest } from "./gateway.ts";
 import type { HubEvent } from "./hub.ts";
 import { log } from "./log.ts";
 import { type Device, VERSION } from "./state.ts";
@@ -92,12 +93,14 @@ export function createApp(gateway: Gateway, options: AppOptions = {}): Hono<Env>
     c.header("cache-control", "no-store");
     await next();
   });
-  app.use(
-    "/v1/*",
-    bodyLimit({
-      maxSize: 64 * 1024,
-      onError: (c) => c.json(errorBody("bad_request", "Request too large."), 413),
-    }),
+  // Everything but a turn's recording is small. The turn route sets its own limit, after
+  // authentication, so only a paired device can make the gateway read 2 MB.
+  const smallBody = bodyLimit({
+    maxSize: 64 * 1024,
+    onError: (c) => c.json(errorBody("bad_request", "Request too large."), 413),
+  });
+  app.use("/v1/*", (c, next) =>
+    c.req.method === "POST" && c.req.path === "/v1/turns" ? next() : smallBody(c, next),
   );
 
   app.get("/v1/health", (c) =>
@@ -169,6 +172,51 @@ export function createApp(gateway: Gateway, options: AppOptions = {}): Hono<Env>
     // Accepted at once; `call` events report when the close is confirmed.
     void gateway.endCall(c.req.param("id")).catch(() => {});
     return c.body(null, 202);
+  });
+
+  app.post(
+    "/v1/turns",
+    bodyLimit({
+      maxSize: TURN_AUDIO_MAX_BYTES,
+      onError: (c) => c.json(errorBody("bad_request", "The request is larger than 2 MB."), 413),
+    }),
+    async (c) => {
+      const type = (c.req.header("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
+      let request: TurnRequest;
+      if (type === "application/json") {
+        const body = (await c.req.json().catch(() => ({}))) as { text?: unknown; speak?: unknown };
+        if (typeof body.text !== "string")
+          return c.json(errorBody("bad_request", "Text or a recording is required."), 400);
+        const text = body.text.trim();
+        if (!text) return c.json(errorBody("bad_request", "Text is empty."), 400);
+        if (text.length > TURN_TEXT_MAX_CHARS)
+          return c.json(
+            errorBody("bad_request", `Text is longer than ${TURN_TEXT_MAX_CHARS} characters.`),
+            400,
+          );
+        request = { text, speak: body.speak === true };
+      } else if ((TURN_AUDIO_TYPES as readonly string[]).includes(type)) {
+        const bytes = new Uint8Array(await c.req.arrayBuffer());
+        if (!bytes.length) return c.json(errorBody("bad_request", "The recording is empty."), 400);
+        request = { audio: { bytes, contentType: type }, speak: c.req.query("speak") !== "0" };
+      } else {
+        return c.json(
+          errorBody(
+            "bad_request",
+            type
+              ? `${type} is not a supported recording. Send JSON text, or ${TURN_AUDIO_TYPES.join(", ")}.`
+              : "Text or a recording is required.",
+          ),
+          400,
+        );
+      }
+      return c.json(await gateway.turn(request, c.get("device").id, c.req.raw.signal));
+    },
+  );
+
+  app.delete("/v1/inbox", (c) => {
+    gateway.clearInbox();
+    return c.body(null, 204);
   });
 
   app.get("/v1/events", (c) =>

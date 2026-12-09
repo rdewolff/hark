@@ -78,6 +78,10 @@ export type ErrorCode =
   | "live_rejected"
   | "t3_unreachable"
   | "t3_auth_expired"
+  /** A turn's recording held nothing intelligible. */
+  | "no_speech"
+  /** OpenAI failed a turn for another reason than the key or the quota. */
+  | "turn_failed"
   | "unauthorized"
   | "invalid_code"
   | "rate_limited"
@@ -107,6 +111,39 @@ export type ErrorCode =
 
 export interface ErrorBody {
   error: { code: ErrorCode; message: string };
+}
+
+// ---------------------------------------------------------------------------
+// Turns (`POST /v1/turns`): one request in, one short answer out, with no call open.
+
+/** What `POST /v1/turns` takes as a recording, by content type. */
+export const TURN_AUDIO_TYPES = [
+  "audio/mp4",
+  "audio/m4a",
+  "audio/x-m4a",
+  "audio/aac",
+  "audio/mpeg",
+  "audio/wav",
+  "audio/x-wav",
+] as const;
+export type TurnAudioType = (typeof TURN_AUDIO_TYPES)[number];
+
+/** Typed requests, after trimming. */
+export const TURN_TEXT_MAX_CHARS = 4_000;
+/** One recorded utterance. */
+export const TURN_AUDIO_MAX_BYTES = 2 * 1024 * 1024;
+
+export interface TurnResult {
+  turnId: string;
+  /** The user's words: the transcription, or the text that was sent. */
+  transcript: string;
+  /** Plain speech, one to three short sentences. */
+  reply: string;
+  /** MP3 of `reply`; `null` when speaking was off or synthesis failed. */
+  audio: { mime: "audio/mpeg"; base64: string } | null;
+  /** As in `GET /v1/state`, after the turn. */
+  threads: ThreadCard[];
+  inbox: InboxItem[];
 }
 
 // ---------------------------------------------------------------------------
