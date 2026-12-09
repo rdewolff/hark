@@ -48,6 +48,10 @@ final class CarPlayScreen: NSObject, CPInterfaceControllerDelegate {
   private var voiceState: String?
   /// A present or dismiss is under way; `update` runs again when it ends.
   private var transitioning = false
+  /// Presents CarPlay refused in a row during this call. A refused present is asked again after a
+  /// pause, and only a few times: a refusal that lasts must not become a loop of presents.
+  private var refusals = 0
+  private static let maxRefusals = 3
 
   init(controller: CPInterfaceController, state: CarPlayState, onCommand: @escaping (String) -> Void) {
     self.controller = controller
@@ -61,9 +65,17 @@ final class CarPlayScreen: NSObject, CPInterfaceControllerDelegate {
     // The app's look: dark, like its icon and the voice images.
     controller.prefersDarkUserInterfaceStyle = true
     controller.delegate = self
-    controller.setRootTemplate(root, animated: false) { _, _ in }
+    // Nothing is presented over a root that is not there yet.
+    transitioning = true
+    controller.setRootTemplate(root, animated: false) { [weak self] _, _ in
+      DispatchQueue.main.async {
+        MainActor.assumeIsolated {
+          self?.transitioning = false
+          self?.update()
+        }
+      }
+    }
     showRoot(state)
-    update()
   }
 
   func show(_ next: CarPlayState) {
@@ -82,6 +94,7 @@ final class CarPlayScreen: NSObject, CPInterfaceControllerDelegate {
   private func update() {
     guard !transitioning else { return }
     guard let call = state.call else {
+      refusals = 0
       if voice != nil { dismissVoice() }
       return
     }
@@ -140,9 +153,25 @@ final class CarPlayScreen: NSObject, CPInterfaceControllerDelegate {
       DispatchQueue.main.async {
         MainActor.assumeIsolated {
           guard let self else { return }
-          self.transitioning = false
-          if !shown, self.voice === template { self.voice = nil }
-          self.update()
+          if shown {
+            self.refusals = 0
+            self.transitioning = false
+            self.update()
+            return
+          }
+          if self.voice === template { self.voice = nil }
+          self.refusals += 1
+          guard self.refusals <= Self.maxRefusals else {
+            // Given up for now: the next change of state asks once more.
+            self.transitioning = false
+            return
+          }
+          DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+            MainActor.assumeIsolated {
+              self.transitioning = false
+              self.update()
+            }
+          }
         }
       }
     }

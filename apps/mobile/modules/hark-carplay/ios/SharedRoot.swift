@@ -23,6 +23,10 @@ enum SharedReactRoot {
   /// phone's window and loads the app from there. There, everything stays as Expo made it, and
   /// CarPlay waits for the app to be opened on the phone.
   private static let shared: Bool = {
+    // Sharing relies on one window at a time, which only an iPhone guarantees: on an iPad with
+    // several windows, a second window would take the root away from the first. CarPlay is an
+    // iPhone feature, so elsewhere everything stays as Expo made it.
+    guard UIDevice.current.userInterfaceIdiom == .phone else { return false }
     #if DEBUG
       return NSClassFromString("EXDevLauncherController") == nil
     #else

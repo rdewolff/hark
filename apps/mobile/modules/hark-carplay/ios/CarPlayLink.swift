@@ -81,10 +81,13 @@ public final class HarkCarPlaySceneDelegate: UIResponder, CPTemplateApplicationS
     didConnect interfaceController: CPInterfaceController
   ) {
     guard #available(iOS 26.4, *) else { return }
-    // CarPlay may connect the scene in the background; it counts as opened when it comes to the front.
+    // CarPlay may connect the scene before it shows it, or without showing it: it counts as opened
+    // only once it is in front. A scene not yet attached reports that through
+    // `sceneWillEnterForeground` below.
+    let activation = templateApplicationScene.activationState
     CarPlayLink.shared.connect(
       interfaceController,
-      inFront: templateApplicationScene.activationState != .background
+      inFront: activation == .foregroundActive || activation == .foregroundInactive
     )
   }
 

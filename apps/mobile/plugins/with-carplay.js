@@ -4,15 +4,21 @@
 // The entitlement (com.apple.developer.carplay-voice-based-conversation) is added only with
 // HARK_CARPLAY_ENTITLEMENT=1 at prebuild: Apple grants it on request, and until a provisioning
 // profile carries it, nothing that asks for it can be signed for a device or for TestFlight.
+//
+// With the entitlement comes UIApplicationSupportsMultipleScenes: Apple asks a CarPlay app to set
+// it, to say it declares both a phone scene and a CarPlay scene. It also lets an iPad open a second
+// window, so builds without the entitlement keep Expo's value.
 const { withEntitlementsPlist, withInfoPlist } = require("expo/config-plugins");
 
 const ROLE = "CPTemplateApplicationSceneSessionRoleApplication";
 const ENTITLEMENT = "com.apple.developer.carplay-voice-based-conversation";
 
 module.exports = function withCarPlay(config) {
+  const entitled = process.env.HARK_CARPLAY_ENTITLEMENT === "1";
   config = withInfoPlist(config, (mod) => {
     const plist = mod.modResults;
     const manifest = plist.UIApplicationSceneManifest ?? {};
+    if (entitled) manifest.UIApplicationSupportsMultipleScenes = true;
     manifest.UISceneConfigurations = {
       ...manifest.UISceneConfigurations,
       [ROLE]: [
@@ -27,7 +33,7 @@ module.exports = function withCarPlay(config) {
     plist.UIApplicationSceneManifest = manifest;
     return mod;
   });
-  if (process.env.HARK_CARPLAY_ENTITLEMENT !== "1") return config;
+  if (!entitled) return config;
   return withEntitlementsPlist(config, (mod) => {
     mod.modResults[ENTITLEMENT] = true;
     return mod;

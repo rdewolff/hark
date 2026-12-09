@@ -133,11 +133,20 @@ function useMirror(screen: Screen) {
   }, [key]);
 }
 
+/** How long the gateway gets to answer the check below; the car shows "Connecting" meanwhile. */
+const CHECK_TIMEOUT_MS = 8_000;
+
 /** Why a call from the car can't start, before trying: the car can show no prompt or setup. */
 async function checkBeforeCall(api: HarkApi): Promise<CarPlayProblem | null> {
   if ((await native?.microphonePermission()) !== "granted") return "microphone";
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const state = await api.state();
+    // A computer that is asleep answers nothing, and the request alone would wait a minute to say so.
+    const state = await Promise.race([
+      api.state(),
+      new Promise<null>((resolve) => (timer = setTimeout(() => resolve(null), CHECK_TIMEOUT_MS))),
+    ]);
+    if (!state) return "unreachable";
     if (!state.environment.signedIn) return "signed_out";
     if (!state.voiceConfigured) return "no_key";
     return null;
@@ -146,6 +155,8 @@ async function checkBeforeCall(api: HarkApi): Promise<CarPlayProblem | null> {
     // With the gateway down, the HTTPS proxy in front of it (`tailscale serve`) answers 502 itself.
     const proxied = error.code === "internal" && error.status >= 502 && error.status <= 504;
     return error.code === "network" || proxied ? "unreachable" : "failed";
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -172,28 +183,44 @@ export function useCarPlay(gateway: GatewayState, call: CallState) {
   const callRef = useRef(call);
   callRef.current = call;
   const { api } = gateway;
+  /**
+   * End was pressed while the call was still being checked or set up, when there is nothing to
+   * hang up yet: the call is not started, or ends as soon as it can be.
+   */
+  const [endWanted, setEndWanted] = useState(false);
+  const endWantedRef = useRef(false);
+  const wantEnd = useCallback((wanted: boolean) => {
+    endWantedRef.current = wanted;
+    setEndWanted(wanted);
+  }, []);
 
   const start = useCallback(async () => {
     if (startingRef.current || callRef.current.phase !== "idle") return;
     startingRef.current = true;
     setStarting(true);
     setProblem(null);
+    wantEnd(false);
+    let started = false;
     try {
       const found = await checkBeforeCall(api);
       if (found) {
-        setProblem(found);
+        // After End, the car goes back to Call rather than to a problem nobody is waiting for.
+        if (!endWantedRef.current) setProblem(found);
         return;
       }
-      // The car left, or a call started from the phone, while this checked.
-      if (!car.connected || callRef.current.phase !== "idle") return;
+      // End was pressed, the car left, or a call started from the phone, while this checked.
+      if (endWantedRef.current || !car.connected || callRef.current.phase !== "idle") return;
       fromCar.current = true;
       wentLive.current = false;
+      started = true;
       await callRef.current.start();
     } finally {
       startingRef.current = false;
       setStarting(false);
+      // Nothing was started, so nothing is left to end.
+      if (!started) wantEnd(false);
     }
-  }, [api]);
+  }, [api, wantEnd]);
 
   useOpening(true, call.phase, () => void start());
 
@@ -201,14 +228,16 @@ export function useCarPlay(gateway: GatewayState, call: CallState) {
     const onCommand = (command: Command) => {
       const current = callRef.current;
       if (command === "call") void start();
-      else if (command === "end") void current.hangUp();
-      else if ((command === "mute") !== current.muted) current.toggleMute();
+      else if (command === "end") {
+        if (startingRef.current || current.phase === "connecting") wantEnd(true);
+        void current.hangUp();
+      } else if ((command === "mute") !== current.muted) current.toggleMute();
     };
     commandListeners.add(onCommand);
     return () => {
       commandListeners.delete(onCommand);
     };
-  }, [start]);
+  }, [start, wantEnd]);
 
   const { phase, inCall, ending, hangUp } = call;
   useEffect(() => {
@@ -217,15 +246,19 @@ export function useCarPlay(gateway: GatewayState, call: CallState) {
       setProblem(null);
       return;
     }
-    if (fromCar.current && !wentLive.current) setProblem("failed");
+    // A call the driver ended before it went live did not fail.
+    if (fromCar.current && !wentLive.current && !endWantedRef.current) setProblem("failed");
     fromCar.current = false;
-  }, [phase]);
+    wantEnd(false);
+  }, [phase, wantEnd]);
 
-  // A call from the car must not carry on from the phone's loudspeaker in a pocket. `hangUp` does
-  // nothing until the call is set up, so this runs again as the call moves on.
+  // A call from the car must not carry on from the phone's loudspeaker in a pocket, and one the
+  // driver ended while it was being set up must not go on. `hangUp` does nothing until the call is
+  // set up, so this runs again as the call moves on.
   useEffect(() => {
-    if (!connected && fromCar.current && inCall && !ending) void hangUp();
-  }, [connected, inCall, ending, phase, hangUp]);
+    const carLeft = !connected && fromCar.current;
+    if ((carLeft || endWanted) && inCall && !ending) void hangUp();
+  }, [connected, endWanted, inCall, ending, phase, hangUp]);
 
   useEffect(() => {
     if (!connected) setProblem(null);
@@ -234,9 +267,10 @@ export function useCarPlay(gateway: GatewayState, call: CallState) {
   // Opening Hark shows the call screen at once, while the call is checked and set up.
   const connecting = phase === "idle" && (starting || openedAt !== null);
   const voice = carPlayVoice(connecting ? "connecting" : phase, gateway.toolActivity);
-  // The working title stays until the next tool, so the template is not rebuilt when a tool ends.
+  // The working title stays the last tool's until the next tool, so the template is not rebuilt
+  // each time a tool ends while the work goes on.
   const workingTitle = useRef(PHASE_LABEL.working);
-  if (voice?.state === "working") workingTitle.current = voice.title;
+  if (voice?.state === "working" && gateway.toolActivity) workingTitle.current = voice.title;
   useMirror(
     voice
       ? {
@@ -251,7 +285,7 @@ export function useCarPlay(gateway: GatewayState, call: CallState) {
               working: workingTitle.current,
             },
             muted: call.muted,
-            ending,
+            ending: ending || endWanted,
           },
         }
       : {
