@@ -142,8 +142,15 @@ export class Threads {
     }
   }
 
-  /** Watches threads the voice started or messaged, and remembers its own interrupts. */
-  onToolResult(name: string, args: Record<string, unknown>, result: McpCallResult): void {
+  /**
+   * Watches threads the voice started or messaged, and remembers its own interrupts. Returns the
+   * card's refresh from T3 when there is one, for a caller that wants the title before it answers.
+   */
+  onToolResult(
+    name: string,
+    args: Record<string, unknown>,
+    result: McpCallResult,
+  ): Promise<unknown> | undefined {
     const data = (result.structuredContent ?? {}) as Record<string, unknown>;
     const threadId =
       typeof data.threadId === "string"
@@ -151,17 +158,18 @@ export class Threads {
         : typeof args.threadId === "string"
           ? args.threadId
           : null;
-    if (!threadId) return;
+    if (!threadId) return undefined;
     if (name === "t3_thread_launch" || name === "t3_thread_send") {
       this.upsert(threadId, {
         status: cardStatus(data.status) ?? "running",
         ...(typeof args.title === "string" && !this.get(threadId) ? { title: args.title } : {}),
         ...(typeof data.link === "string" ? { link: data.link } : {}),
       });
-      void this.describe(threadId, cardStatus(data.status) ?? "running");
-    } else if (name === "t3_thread_interrupt" && data.status !== "no_active_run") {
-      this.selfInterrupts.set(threadId, Date.now());
+      return this.describe(threadId, cardStatus(data.status) ?? "running");
     }
+    if (name === "t3_thread_interrupt" && data.status !== "no_active_run")
+      this.selfInterrupts.set(threadId, Date.now());
+    return undefined;
   }
 
   consumeSelfInterrupt(threadId: string): boolean {

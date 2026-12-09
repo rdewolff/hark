@@ -62,6 +62,8 @@ const SAME_TEXT: Partial<Record<ErrorCode, string>> = {
   t3_wrong_code_kind:
     "That is a Hark pairing code, for phones. This field needs a code from T3 Code.",
   openai_key_rejected: "OpenAI rejected the API key.",
+  no_speech: "Hark didn't hear anything in that recording. Try again.",
+  turn_failed: "OpenAI couldn't answer that request. Try again in a moment.",
   tailscale_not_logged_in: "Open Tailscale and sign in, then check again.",
   tailscale_failed: "Tailscale couldn't turn on phone access. Check Tailscale, then try again.",
 };

@@ -81,8 +81,15 @@ export interface FunctionTool {
 
 export type BackendTool = FunctionTool | { type: "tool_search" };
 
-/** T3's tools as Responses functions: names, descriptions and schemas unchanged. */
-export function backendTools(tools: readonly McpTool[], policy: ToolPolicy): BackendTool[] {
+/**
+ * T3's tools as Responses functions: names, descriptions and schemas unchanged. `endCall: false`
+ * leaves out the hang-up function, for turns, which have no call.
+ */
+export function backendTools(
+  tools: readonly McpTool[],
+  policy: ToolPolicy,
+  options: { endCall?: boolean } = {},
+): BackendTool[] {
   const out: BackendTool[] = [];
   let deferred = 0;
   for (const tool of tools) {
@@ -98,14 +105,15 @@ export function backendTools(tools: readonly McpTool[], policy: ToolPolicy): Bac
       ...(direct ? {} : { defer_loading: true as const }),
     });
   }
-  out.push({
-    type: "function",
-    name: END_CALL,
-    description:
-      "Hang up this voice call. Use it when the user wants to end the call, then say a very short goodbye.",
-    parameters: { type: "object", properties: {}, additionalProperties: false },
-    strict: false,
-  });
+  if (options.endCall ?? true)
+    out.push({
+      type: "function",
+      name: END_CALL,
+      description:
+        "Hang up this voice call. Use it when the user wants to end the call, then say a very short goodbye.",
+      parameters: { type: "object", properties: {}, additionalProperties: false },
+      strict: false,
+    });
   if (deferred > 0) out.push({ type: "tool_search" });
   return out;
 }
@@ -181,20 +189,103 @@ export interface ToolCall {
   arguments: string;
 }
 
+/**
+ * Decides when a confirm-listed call may run. The model cannot satisfy it by itself: a refused
+ * call runs only after the user has been asked and has answered.
+ */
+export interface ConfirmGate {
+  /** True once for a call that was refused and then answered by the user; the answer is used up. */
+  confirmed(key: string): boolean;
+  /** Records that this call was refused just now, so the user must be asked. */
+  refused(key: string): void;
+}
+
+/**
+ * The gate of a call. A refusal is answered when the voice spoke after it (asking) and the user then
+ * began a new turn (answering). A late transcript of the request, or the model retrying, never counts.
+ */
+export class CallGate implements ConfirmGate {
+  private readonly refusals = new Map<string, number>();
+  private readonly answeredSince: (at: number) => boolean;
+  private readonly now: () => number;
+
+  /** `answeredSince(at)`: the voice asked after `at` (ms), then the user took a new turn. */
+  constructor(answeredSince: (at: number) => boolean, now: () => number = Date.now) {
+    this.answeredSince = answeredSince;
+    this.now = now;
+  }
+
+  confirmed(key: string): boolean {
+    const at = this.refusals.get(key);
+    if (at === undefined || !this.answeredSince(at)) return false;
+    this.refusals.delete(key);
+    return true;
+  }
+
+  refused(key: string): void {
+    this.refusals.set(key, this.now());
+  }
+}
+
+/** How long a refusal in a turn waits for the user's answer before it must be asked again. */
+export const TURN_REFUSAL_TTL_MS = 5 * 60_000;
+
+/**
+ * The gate of one device's turns. A refusal is answered by a later turn from the same device, and
+ * only once the reply of the turn that was refused reached the user: that reply asked. Inside one
+ * turn only the model could have "answered", so a retry there is refused again.
+ */
+export class TurnGate implements ConfirmGate {
+  private readonly refusals = new Map<string, { turn: number; at: number; asked: boolean }>();
+  private turn = 0;
+  private readonly now: () => number;
+
+  constructor(now: () => number = Date.now) {
+    this.now = now;
+  }
+
+  /** A new turn from this device begins. */
+  begin(): void {
+    this.turn += 1;
+    for (const [key, refusal] of this.refusals)
+      if (this.now() - refusal.at > TURN_REFUSAL_TTL_MS) this.refusals.delete(key);
+  }
+
+  /** The current turn's reply went back to the user, so what it refused has been asked. */
+  asked(): void {
+    for (const refusal of this.refusals.values())
+      if (refusal.turn === this.turn) refusal.asked = true;
+  }
+
+  confirmed(key: string): boolean {
+    const refusal = this.refusals.get(key);
+    if (
+      !refusal?.asked ||
+      refusal.turn >= this.turn ||
+      this.now() - refusal.at > TURN_REFUSAL_TTL_MS
+    )
+      return false;
+    this.refusals.delete(key);
+    return true;
+  }
+
+  refused(key: string): void {
+    this.refusals.set(key, { turn: this.turn, at: this.now(), asked: false });
+  }
+}
+
 export interface ToolRunnerDeps {
   callTool: (name: string, args: Record<string, unknown>) => Promise<McpCallResult>;
-  /** Whether the user answered after `at` (ms): the voice asked, then the user took a new turn. */
-  answeredSince: (at: number) => boolean;
-  onEndCall: () => void;
+  gate: ConfirmGate;
+  /** Hangs up the call. A turn has no call, so without it `end_call` is refused. */
+  onEndCall?: () => void;
   onActivity: (name: string, state: "running" | "done" | "failed") => void;
   onResult?: (name: string, args: Record<string, unknown>, result: McpCallResult) => void;
   onAuthExpired: () => void;
-  now?: () => number;
 }
 
 /** Runs the backend's function calls against T3 Code, with the confirm gate in front. */
 export class ToolRunner {
-  private readonly refusals = new Map<string, number>();
   private readonly policy: ToolPolicy;
   private readonly deps: ToolRunnerDeps;
 
@@ -204,7 +295,6 @@ export class ToolRunner {
   }
 
   async run(call: ToolCall): Promise<string> {
-    const now = this.deps.now ?? Date.now;
     let args: Record<string, unknown>;
     try {
       const parsed = call.arguments.trim() ? JSON.parse(call.arguments) : {};
@@ -216,23 +306,22 @@ export class ToolRunner {
     }
 
     if (call.name === END_CALL) {
+      if (!this.deps.onEndCall) return JSON.stringify({ error: "There is no call to end." });
       this.deps.onEndCall();
       return "The call ends in a few seconds. Say a very short goodbye and nothing else.";
     }
     if (matchesName(this.policy.hidden, call.name)) {
-      return JSON.stringify({ error: `${call.name} is not available in a voice call.` });
+      return JSON.stringify({ error: `${call.name} is not available to voice.` });
     }
 
     if (needsConfirmation(this.policy.confirm, call.name, args)) {
       const key = `${call.name} ${canonicalArgs(args)}`;
-      const refusedAt = this.refusals.get(key);
-      if (refusedAt === undefined || !this.deps.answeredSince(refusedAt)) {
-        this.refusals.set(key, now());
+      if (!this.deps.gate.confirmed(key)) {
+        this.deps.gate.refused(key);
         return JSON.stringify({
           confirmation_required: `${call.name}: ${summarizeArgs(args)}. Ask the user to confirm, and call it again with the same arguments only after they say yes.`,
         });
       }
-      this.refusals.delete(key);
     }
 
     this.deps.onActivity(call.name, "running");

@@ -1,5 +1,5 @@
 import { HarkError } from "./messages.ts";
-import type { ErrorCode, GatewaySnapshot, HubEvent } from "./wire.ts";
+import type { ErrorCode, GatewaySnapshot, HubEvent, TurnAudioType, TurnResult } from "./wire.ts";
 
 export {
   HarkError,
@@ -15,6 +15,11 @@ export interface ClientOptions {
   fetchImpl?: typeof fetch;
 }
 
+/** A turn: typed text, or one recorded utterance. The spoken reply is off for text by default. */
+export type TurnRequest =
+  | { text: string; speak?: boolean }
+  | { audio: Blob | ArrayBuffer; type: TurnAudioType; speak?: boolean };
+
 /** The gateway's HTTP API. */
 export class HarkApi {
   readonly baseUrl: string;
@@ -28,16 +33,28 @@ export class HarkApi {
   }
 
   /** One JSON request; errors become `HarkError`s with the gateway's code. */
-  async request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  request<T>(method: string, path: string, body?: unknown): Promise<T> {
+    return this.send<T>(
+      method,
+      path,
+      body === undefined ? undefined : { body: JSON.stringify(body), type: "application/json" },
+    );
+  }
+
+  private async send<T>(
+    method: string,
+    path: string,
+    payload?: { body: string | Blob | ArrayBuffer; type: string },
+  ): Promise<T> {
     let response: Response;
     try {
       response = await this.fetchImpl(`${this.baseUrl}${path}`, {
         method,
         headers: {
-          ...(body === undefined ? {} : { "content-type": "application/json" }),
+          ...(payload ? { "content-type": payload.type } : {}),
           ...(this.token ? { authorization: `Bearer ${this.token}` } : {}),
         },
-        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        ...(payload ? { body: payload.body } : {}),
       });
     } catch (error) {
       throw new HarkError("network", error instanceof Error ? error.message : "Network error");
@@ -82,6 +99,24 @@ export class HarkApi {
 
   endCall(callId: string): Promise<void> {
     return this.request("DELETE", `/v1/calls/${encodeURIComponent(callId)}`);
+  }
+
+  /** One request answered with T3 Code's tools, no call needed. It can take about 40 seconds. */
+  turn(request: TurnRequest): Promise<TurnResult> {
+    if ("text" in request)
+      return this.request("POST", "/v1/turns", {
+        text: request.text,
+        ...(request.speak === undefined ? {} : { speak: request.speak }),
+      });
+    return this.send("POST", request.speak === false ? "/v1/turns?speak=0" : "/v1/turns", {
+      body: request.audio,
+      type: request.type,
+    });
+  }
+
+  /** Empties "While you were away". */
+  clearInbox(): Promise<void> {
+    return this.request("DELETE", "/v1/inbox");
   }
 
   /** Follows `GET /v1/events`, reconnecting until the returned function is called. */

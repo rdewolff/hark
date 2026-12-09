@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { TURN_AUDIO_MAX_BYTES, TURN_AUDIO_TYPES, TURN_TEXT_MAX_CHARS } from "@hark/core/wire";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { type Context, Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
@@ -7,9 +8,10 @@ import { streamSSE } from "hono/streaming";
 
 import { authenticate, RateLimit, redeemPairingCode } from "./devices.ts";
 import { type AdminDeps, adminRoutes } from "./admin.ts";
-import { type Gateway, GatewayError, LOCAL_DEVICE } from "./gateway.ts";
+import { type Gateway, GatewayError, LOCAL_DEVICE, type TurnRequest } from "./gateway.ts";
 import type { HubEvent } from "./hub.ts";
 import { log } from "./log.ts";
+import { RELAY_AUDIO, RELAY_CHUNK } from "./relay.ts";
 import { type Device, VERSION } from "./state.ts";
 
 export interface AppOptions {
@@ -92,12 +94,14 @@ export function createApp(gateway: Gateway, options: AppOptions = {}): Hono<Env>
     c.header("cache-control", "no-store");
     await next();
   });
-  app.use(
-    "/v1/*",
-    bodyLimit({
-      maxSize: 64 * 1024,
-      onError: (c) => c.json(errorBody("bad_request", "Request too large."), 413),
-    }),
+  // Everything but a turn's recording is small. The turn route sets its own limit, after
+  // authentication, so only a paired device can make the gateway read 2 MB.
+  const smallBody = bodyLimit({
+    maxSize: 64 * 1024,
+    onError: (c) => c.json(errorBody("bad_request", "Request too large."), 413),
+  });
+  app.use("/v1/*", (c, next) =>
+    c.req.method === "POST" && c.req.path === "/v1/turns" ? next() : smallBody(c, next),
   );
 
   app.get("/v1/health", (c) =>
@@ -150,11 +154,90 @@ export function createApp(gateway: Gateway, options: AppOptions = {}): Hono<Env>
   app.get("/v1/state", (c) => c.json(gateway.snapshot()));
 
   app.post("/v1/calls", async (c) => {
-    const body = (await c.req.json().catch(() => ({}))) as { sdp?: unknown };
+    const body = (await c.req.json().catch(() => ({}))) as {
+      sdp?: unknown;
+      transport?: unknown;
+      audio?: unknown;
+    };
+    if (body.transport === "relay") {
+      const audio = body.audio as { format?: unknown; rate?: unknown } | undefined;
+      if (
+        audio !== undefined &&
+        (audio?.format !== RELAY_AUDIO.format || audio?.rate !== RELAY_AUDIO.rate)
+      )
+        return c.json(
+          errorBody(
+            "bad_request",
+            'A relay call\'s audio is { "format": "pcm16", "rate": 16000 }.',
+          ),
+          400,
+        );
+      return c.json(await gateway.startRelayCall(c.get("device").id), 201);
+    }
     if (typeof body.sdp !== "string")
       return c.json(errorBody("bad_request", "An SDP offer is required."), 400);
     const call = await gateway.startCall(body.sdp, c.get("device").id);
     return c.json(call, 201);
+  });
+
+  // A relay call's frames: one long response, until the call is over.
+  app.get("/v1/calls/:id/stream", (c) => {
+    const frames = gateway.relayStream(c.req.param("id"));
+    const token = (c.req.header("authorization") ?? "").slice(7).trim();
+    const trusted = isTrusted(c);
+    let checkedAt = Date.now();
+    // As on the event stream, a device revoked while connected loses the stream: checked at most
+    // once a second, and a keepalive comes at least every 5.
+    const guarded = frames.pipeThrough(
+      new TransformStream<Uint8Array, Uint8Array>({
+        transform(chunk, controller) {
+          if (!trusted && Date.now() - checkedAt > 1_000) {
+            checkedAt = Date.now();
+            if (!authenticate(gateway.credentials, token)) {
+              controller.terminate();
+              return;
+            }
+          }
+          controller.enqueue(chunk);
+        },
+      }),
+    );
+    return c.body(guarded, 200, { "content-type": "application/octet-stream" });
+  });
+
+  app.post("/v1/calls/:id/audio", async (c) => {
+    const seq = c.req.header("x-hark-seq") ?? "";
+    if (!/^\d{1,15}$/.test(seq))
+      return c.json(
+        errorBody("bad_request", "x-hark-seq numbers the chunks: 0 for the first, then +1."),
+        400,
+      );
+    const chunk = new Uint8Array(await c.req.arrayBuffer());
+    if (
+      chunk.length % 2 ||
+      chunk.length < RELAY_CHUNK.minBytes ||
+      chunk.length > RELAY_CHUNK.maxBytes
+    )
+      return c.json(
+        errorBody(
+          "bad_request",
+          "A chunk is 20 ms to 1 s of 16-bit PCM at 16 kHz: 640 to 32,000 bytes, an even number.",
+        ),
+        400,
+      );
+    gateway.relayAudio(c.req.param("id"), Number(seq), chunk);
+    return c.body(null, 204);
+  });
+
+  app.post("/v1/calls/:id/mute", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as { muted?: unknown };
+    if (typeof body.muted !== "boolean")
+      return c.json(
+        errorBody("bad_request", "{ muted: true } or { muted: false } is required."),
+        400,
+      );
+    gateway.muteRelay(c.req.param("id"), body.muted);
+    return c.body(null, 204);
   });
 
   app.post("/v1/calls/:id/text", async (c) => {
@@ -169,6 +252,51 @@ export function createApp(gateway: Gateway, options: AppOptions = {}): Hono<Env>
     // Accepted at once; `call` events report when the close is confirmed.
     void gateway.endCall(c.req.param("id")).catch(() => {});
     return c.body(null, 202);
+  });
+
+  app.post(
+    "/v1/turns",
+    bodyLimit({
+      maxSize: TURN_AUDIO_MAX_BYTES,
+      onError: (c) => c.json(errorBody("bad_request", "The request is larger than 2 MB."), 413),
+    }),
+    async (c) => {
+      const type = (c.req.header("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
+      let request: TurnRequest;
+      if (type === "application/json") {
+        const body = (await c.req.json().catch(() => ({}))) as { text?: unknown; speak?: unknown };
+        if (typeof body.text !== "string")
+          return c.json(errorBody("bad_request", "Text or a recording is required."), 400);
+        const text = body.text.trim();
+        if (!text) return c.json(errorBody("bad_request", "Text is empty."), 400);
+        if (text.length > TURN_TEXT_MAX_CHARS)
+          return c.json(
+            errorBody("bad_request", `Text is longer than ${TURN_TEXT_MAX_CHARS} characters.`),
+            400,
+          );
+        request = { text, speak: body.speak === true };
+      } else if ((TURN_AUDIO_TYPES as readonly string[]).includes(type)) {
+        const bytes = new Uint8Array(await c.req.arrayBuffer());
+        if (!bytes.length) return c.json(errorBody("bad_request", "The recording is empty."), 400);
+        request = { audio: { bytes, contentType: type }, speak: c.req.query("speak") !== "0" };
+      } else {
+        return c.json(
+          errorBody(
+            "bad_request",
+            type
+              ? `${type} is not a supported recording. Send JSON text, or ${TURN_AUDIO_TYPES.join(", ")}.`
+              : "Text or a recording is required.",
+          ),
+          400,
+        );
+      }
+      return c.json(await gateway.turn(request, c.get("device").id, c.req.raw.signal));
+    },
+  );
+
+  app.delete("/v1/inbox", (c) => {
+    gateway.clearInbox();
+    return c.body(null, 204);
   });
 
   app.get("/v1/events", (c) =>
