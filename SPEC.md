@@ -490,6 +490,8 @@ Same three states as web. What the native app adds, and the reason it exists:
 
 `rtc` is `react-native-webrtc`'s `RTCPeerConnection` and `mediaDevices.getUserMedia`. No other platform code in the call path.
 
+The Apple Watch app is specified in [SPEC-WATCH.md](SPEC-WATCH.md).
+
 #### One-tap start (iOS)
 
 Two ways to start a call without first opening the app and pressing Call:

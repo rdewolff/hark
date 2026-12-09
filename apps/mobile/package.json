@@ -10,6 +10,7 @@
     "prebuild": "expo prebuild",
     "export": "expo export",
     "typecheck": "tsc -p tsconfig.json",
+    "test:watch": "swift test --package-path test/watch --scratch-path \"${TMPDIR:-/tmp}/hark-watch-tests\"",
     "doctor": "expo-doctor"
   },
   "dependencies": {

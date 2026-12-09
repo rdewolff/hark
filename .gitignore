@@ -7,3 +7,4 @@ apps/mobile/ios
 apps/mobile/android
 coverage
 apps/desktop/release
+apps/mobile/targets/watch/Assets.xcassets/AppIcon.appiconset
