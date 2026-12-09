@@ -259,6 +259,8 @@ xcodebuild -exportArchive -archivePath build/Hark.xcarchive -exportPath build/ex
 
 `ExportOptions.plist` holds `method` `app-store-connect`, `destination` `upload`, `signingStyle` `automatic` and your `teamID`. Xcode registers the widget's bundle identifier on the first export.
 
+**CarPlay.** Open Hark on the car's screen and a call starts: the phone's own call, which the app shows too. The car shows whether Hark is connecting, listening, speaking or working, with **Mute** and **End**, and nothing from the conversation. A call started from the car ends when you leave the car; after you end a call, nothing restarts until you open Hark again or press **Call**. It needs Apple's CarPlay entitlement for voice-based conversational apps (iOS 26.4 or later), which Apple grants on request at <https://developer.apple.com/contact/request/carplay/>. Until then builds leave it out, and TestFlight works exactly as above. Once it is granted, enable it for `dev.hark.voice` in your developer account and prebuild with `HARK_CARPLAY_ENTITLEMENT=1 npx expo prebuild -p ios --clean`. [SPEC-CARPLAY.md](SPEC-CARPLAY.md) has the design and what has been verified.
+
 ## Privacy and security
 
 - Your audio goes from your device straight to OpenAI, under your API account and OpenAI's terms. It does not pass through the gateway.
