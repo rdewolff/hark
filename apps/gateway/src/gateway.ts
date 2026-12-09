@@ -9,14 +9,14 @@ import type {
 
 import { describeNotice } from "@hark/core/messages";
 
-import { answer, turnInput } from "./brain.ts";
+import { answer, beforeDeadline, turnInput } from "./brain.ts";
 import { CallSession, type CallDeps, type LiveInputMessage } from "./call.ts";
 import { Hub } from "./hub.ts";
 import { type LiveEndpoint, LiveError, safetyIdentifier } from "./live.ts";
 import { log } from "./log.ts";
 import { Milestones } from "./milestones.ts";
 import { OpenAIError, speechVoice, synthesize, transcribe } from "./openai.ts";
-import { RELAY_AUDIO, type RELAY_TIMING } from "./relay.ts";
+import { MAX_CHUNKS_AHEAD, RELAY_AUDIO, type RELAY_TIMING } from "./relay.ts";
 import {
   type Config,
   CredentialStore,
@@ -48,6 +48,7 @@ export type GatewayErrorCode =
   | "t3_auth_expired"
   | "no_speech"
   | "turn_failed"
+  | "unauthorized"
   | "not_found"
   | "call_ending"
   | "bad_request"
@@ -107,10 +108,14 @@ export interface GatewayOptions {
 
 export type { GatewaySnapshot } from "@hark/core/wire";
 
-/** A turn's request: typed text, or one recorded utterance with its content type. */
-export type TurnRequest =
-  | { text: string; speak: boolean }
-  | { audio: { bytes: Uint8Array; contentType: string }; speak: boolean };
+/**
+ * A turn's request: typed text, or one recorded utterance with its content type. `answers` is the
+ * `turnId` of the reply the user is answering, when the client says so.
+ */
+export type TurnRequest = (
+  | { text: string }
+  | { audio: { bytes: Uint8Array; contentType: string } }
+) & { speak: boolean; answers?: string };
 
 /**
  * A turn answers within about 40 seconds: the transcription and the model share the first 32, and
@@ -498,10 +503,12 @@ export class Gateway {
    * Projects, the voice's thread cards and the inbox. A call opens by telling the inbox; for a turn
    * all of it is background to the request it answers.
    */
-  private async workspaceSummary(purpose: "call" | "turn"): Promise<string> {
-    await this.threads
+  private async workspaceSummary(purpose: "call" | "turn", deadline?: number): Promise<string> {
+    const refreshed = this.threads
       .refreshProjects(true)
       .catch((error) => log.warn(`project list: ${(error as Error).message}`));
+    // A turn does not wait past its deadline: the summary then names the projects already known.
+    await (deadline === undefined ? refreshed : beforeDeadline(refreshed, deadline));
     const lines: string[] = [];
     if (purpose === "turn")
       lines.push("Background on the user's T3 Code workspace. It is context, not a request.");
@@ -622,6 +629,20 @@ export class Gateway {
     const input = await this.seedInput();
     const key = (item: { at: string; text: string }) => `${item.at} ${item.text}`;
     const seeded = new Set(this.store.state.inbox.map(key));
+    const tellInbox = (started: { announce: (text: string) => void }) => {
+      // The opening context carried the seeded items; anything that arrived while the call
+      // was connecting is said now instead.
+      const inbox = this.store.state.inbox;
+      if (!inbox.length) return;
+      for (const item of inbox) if (!seeded.has(key(item))) started.announce(item.text);
+      this.store.state.inbox = [];
+      this.store.save();
+      this.hub.emit({ type: "inbox", inbox: [] });
+    };
+    // A relay session starts before `create` returns, and OpenAI can end it at once: the inbox is
+    // emptied only once the call is known to be open, or its notes would be lost unheard.
+    let accepted = false;
+    let startedEarly: { announce: (text: string) => void } | undefined;
 
     let call: CallSession;
     try {
@@ -639,14 +660,8 @@ export class Gateway {
         onState: (callId, state, detail) =>
           this.hub.emit({ type: "call", callId, state, ...detail }),
         onStarted: (started) => {
-          // The opening context carried the seeded items; anything that arrived while the call
-          // was connecting is said now instead.
-          const inbox = this.store.state.inbox;
-          if (!inbox.length) return;
-          for (const item of inbox) if (!seeded.has(key(item))) started.announce(item.text);
-          this.store.state.inbox = [];
-          this.store.save();
-          this.hub.emit({ type: "inbox", inbox: [] });
+          if (accepted) tellInbox(started);
+          else startedEarly = started;
         },
         onTurn: (turn) => {
           if (!this.config.history) return;
@@ -678,12 +693,14 @@ export class Gateway {
     // A relay session can end as it starts (OpenAI closed its socket): the open call stays.
     if (!call.isOpen)
       throw new GatewayError("live_rejected", "OpenAI ended the voice session as it started.", 502);
+    accepted = true;
     // One call at a time: the old one ends only once its replacement exists.
     const previous = this.call;
     this.call = call;
     this.callDevice = deviceId;
     if (previous?.isOpen) void previous.close("replaced");
     this.hub.emit({ type: "call", callId: call.callId, state: call.state });
+    if (startedEarly) tellInbox(startedEarly);
     return call;
   }
 
@@ -705,7 +722,12 @@ export class Gateway {
   }
 
   relayAudio(callId: string, seq: number, chunk: Uint8Array): void {
-    this.relayCall(callId).relayAudio(seq, chunk);
+    if (!this.relayCall(callId).relayAudio(seq, chunk))
+      throw new GatewayError(
+        "bad_request",
+        `x-hark-seq ${seq} is more than ${MAX_CHUNKS_AHEAD} chunks ahead of the next one due.`,
+        400,
+      );
   }
 
   muteRelay(callId: string, muted: boolean): void {
@@ -735,23 +757,39 @@ export class Gateway {
   /**
    * One request answered with T3 Code's tools and no call: transcribe a recording, run the backend
    * until it answers, speak the answer when asked. A turn waits for the one before it; one whose
-   * client gave up while it waited never starts.
+   * client gave up, or whose device was unpaired, while it waited never starts. `signal` is the
+   * request's: a reply written to a client that left reached no one.
    */
   turn(request: TurnRequest, deviceId: string, signal?: AbortSignal): Promise<TurnResult> {
     const run = this.turns.then(() => {
       if (signal?.aborted) throw new GatewayError("bad_request", "The request was cancelled.", 400);
-      return this.runTurn(request, deviceId);
+      // The device was checked when the request came in, which may be a while ago.
+      if (
+        deviceId !== LOCAL_DEVICE.id &&
+        !this.credentials.read().devices.some((device) => device.id === deviceId)
+      )
+        throw new GatewayError("unauthorized", "This device is not paired. Pair it again.", 401);
+      return this.runTurn(request, deviceId, signal);
     });
     this.turns = run.catch(() => undefined);
     return run;
   }
 
-  private async runTurn(request: TurnRequest, deviceId: string): Promise<TurnResult> {
+  private async runTurn(
+    request: TurnRequest,
+    deviceId: string,
+    signal: AbortSignal | undefined,
+  ): Promise<TurnResult> {
+    const turnId = `turn_${randomBytes(6).toString("hex")}`;
     const startedAt = Date.now();
     const timing = { ...TURN_TIMING, ...this.options.turnTiming };
+    const deadline = startedAt + timing.answerMs;
     const config = this.config;
     const endpoint: LiveEndpoint = { apiKey: this.openaiKey(), baseUrl: config.live.baseUrl };
-    const tools = await this.listTools();
+    // T3 Code's own timeouts are 30 seconds each: a slow T3 Code must not stretch the turn.
+    const tools = await beforeDeadline(this.listTools(), deadline);
+    if (!tools)
+      throw new GatewayError("t3_unreachable", "T3 Code did not list its tools in time.", 503);
     const policy = toolPolicy(config.tools);
     const safetyId = safetyIdentifier(deviceId);
     const fetchImpl = this.options.fetchImpl;
@@ -765,7 +803,9 @@ export class Gateway {
           transcribe(endpoint, request.audio, {
             ...extras,
             model: config.turns.transcriptionModel,
-            signal: AbortSignal.timeout(timing.transcribeMs),
+            signal: AbortSignal.timeout(
+              Math.max(0, Math.min(timing.transcribeMs, deadline - Date.now())),
+            ),
           }),
         "OpenAI did not transcribe the recording in time.",
       );
@@ -779,12 +819,12 @@ export class Gateway {
       gate = new TurnGate();
       this.turnGates.set(deviceId, gate);
     }
-    gate.begin();
+    const confirm = gate.begin(request.answers);
     let authLost = false;
     const cards: Array<Promise<unknown>> = [];
     const runner = new ToolRunner(policy, {
       callTool: (name, args) => this.t3().callTool(name, args),
-      gate,
+      gate: confirm,
       onActivity: (name, state) => this.hub.emit({ type: "tool", name, state }),
       onResult: (name, args, result) => {
         const refreshed = this.threads.onToolResult(name, args, result);
@@ -806,13 +846,13 @@ export class Gateway {
     const history = config.history ? this.store.state.turns.slice(-SEED_TURNS) : [];
     const { reply, finished } = await openai(
       async () =>
-        answer(turnInput(await this.workspaceSummary("turn"), history, transcript), {
+        answer(turnInput(await this.workspaceSummary("turn", deadline), history, transcript), {
           endpoint,
           config,
           tools: backendTools(tools, policy, { endCall: false }),
           runner,
           ...extras,
-          deadline: startedAt + timing.answerMs,
+          deadline,
           check: expired,
         }),
       "OpenAI did not answer in time.",
@@ -845,10 +885,11 @@ export class Gateway {
 
     // A thread started in this turn shows with its title, not "Untitled thread".
     await within(Promise.allSettled(cards), timing.cardsMs);
-    // The reply goes back now: what it asked to confirm may be answered by the next turn.
-    if (finished) gate.asked();
+    // The reply goes back now, and what it asked to confirm may be answered by the request that
+    // names this turn. A fallback asked nothing, and a client that left was asked nothing.
+    if (finished && !signal?.aborted) gate.delivered(turnId, confirm);
     return {
-      turnId: `turn_${randomBytes(6).toString("hex")}`,
+      turnId,
       transcript,
       reply,
       audio,

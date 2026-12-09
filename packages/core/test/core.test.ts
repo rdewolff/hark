@@ -85,15 +85,21 @@ describe("HarkApi", () => {
     const recording = new Uint8Array([0, 0, 0, 0x18]).buffer;
     await api.turn({ audio: recording, type: "audio/mp4" });
     await api.turn({ audio: recording, type: "audio/x-m4a", speak: false });
+    // The reply the user answers: in the body for text, in the query for a recording.
+    await api.turn({ text: "Yes, delete it.", answers: "turn_1" });
+    await api.turn({ audio: recording, type: "audio/mp4", speak: false, answers: "turn_1" });
 
     expect(sent.map((s) => s.url)).toEqual([
       "http://gw/v1/turns",
       "http://gw/v1/turns",
       "http://gw/v1/turns",
       "http://gw/v1/turns?speak=0",
+      "http://gw/v1/turns",
+      "http://gw/v1/turns?speak=0&answers=turn_1",
     ]);
     expect(sent[0]!.init.body).toBe('{"text":"What\'s running?"}');
     expect(sent[1]!.init.body).toBe('{"text":"Hi","speak":true}');
+    expect(sent[4]!.init.body).toBe('{"text":"Yes, delete it.","answers":"turn_1"}');
     expect(sent[2]!.init).toMatchObject({
       method: "POST",
       body: recording,

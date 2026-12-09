@@ -239,44 +239,61 @@ describe("TurnGate", () => {
     let now = 0;
     return { gate: new TurnGate(() => now), advance: (ms: number) => (now += ms) };
   }
+  /** Turn "t1" refuses the call, and its reply is delivered. */
+  function asked(g: TurnGate) {
+    const t1 = g.begin(undefined);
+    t1.refused(key);
+    g.delivered("t1", t1);
+  }
 
-  it("passes a call refused in an earlier turn whose reply asked", () => {
+  it("confirms a refused call once, in the request that answers the turn that asked", () => {
     const { gate: g } = gate();
-    g.begin();
-    expect(g.confirmed(key)).toBe(false);
-    g.refused(key);
-    g.asked();
-    g.begin();
-    expect(g.confirmed(key)).toBe(true);
-    // The yes is used up.
-    expect(g.confirmed(key)).toBe(false);
+    asked(g);
+    const t2 = g.begin("t1");
+    expect(t2.confirmed(key)).toBe(true);
+    // The yes is used up, inside the turn and after it.
+    expect(t2.confirmed(key)).toBe(false);
+    expect(g.begin("t1").confirmed(key)).toBe(false);
   });
 
-  it("never passes inside the turn that refused, even after a retry", () => {
+  it("never confirms inside the turn that refused, even after a retry", () => {
     const { gate: g } = gate();
-    g.begin();
-    g.refused(key);
-    expect(g.confirmed(key)).toBe(false);
-    g.refused(key);
-    g.asked();
-    expect(g.confirmed(key)).toBe(false);
+    const t1 = g.begin(undefined);
+    t1.refused(key);
+    expect(t1.confirmed(key)).toBe(false);
+    t1.refused(key);
+    expect(t1.confirmed(key)).toBe(false);
   });
 
-  it("does not count a turn whose reply never asked", () => {
+  it("uses the question up in the answering turn, whether or not it makes the call", () => {
     const { gate: g } = gate();
-    g.begin();
-    g.refused(key);
-    g.begin();
-    expect(g.confirmed(key)).toBe(false);
+    asked(g);
+    // "No, leave it": no call, and the turn's reply asks nothing.
+    const t2 = g.begin("t1");
+    g.delivered("t2", t2);
+    expect(g.begin("t1").confirmed(key)).toBe(false);
+    expect(g.begin("t2").confirmed(key)).toBe(false);
   });
 
-  it("forgets a refusal after a few minutes", () => {
+  it("confirms nothing for a request that answers nothing, or another turn", () => {
+    const { gate: g } = gate();
+    asked(g);
+    expect(g.begin(undefined).confirmed(key)).toBe(false);
+    expect(g.begin("t-unknown").confirmed(key)).toBe(false);
+    // Those did not use the question up.
+    expect(g.begin("t1").confirmed(key)).toBe(true);
+  });
+
+  it("does not count a turn whose reply was not delivered", () => {
+    const { gate: g } = gate();
+    g.begin(undefined).refused(key);
+    expect(g.begin("t1").confirmed(key)).toBe(false);
+  });
+
+  it("forgets a question after a few minutes", () => {
     const { gate: g, advance } = gate();
-    g.begin();
-    g.refused(key);
-    g.asked();
+    asked(g);
     advance(TURN_REFUSAL_TTL_MS + 1);
-    g.begin();
-    expect(g.confirmed(key)).toBe(false);
+    expect(g.begin("t1").confirmed(key)).toBe(false);
   });
 });

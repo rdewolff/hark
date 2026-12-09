@@ -134,6 +134,11 @@ export const TURN_TEXT_MAX_CHARS = 4_000;
 export const TURN_AUDIO_MAX_BYTES = 2 * 1024 * 1024;
 
 export interface TurnResult {
+  /**
+   * Names this turn from its start. A request that follows this reply, once the client showed or
+   * spoke it to the user, sends it back as `answers`: that is how a question this reply asked
+   * ("Delete the Website project?") gets its yes.
+   */
   turnId: string;
   /** The user's words: the transcription, or the text that was sent. */
   transcript: string;

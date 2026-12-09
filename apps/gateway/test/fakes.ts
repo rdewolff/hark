@@ -95,6 +95,8 @@ export interface FakeOpenAI {
   transcriptionStatus: number;
   speech: Array<{ body: Record<string, unknown>; headers: IncomingMessage["headers"] }>;
   speechStatus: number;
+  /** A 200 from `/v1/responses` or `/v1/audio/transcriptions` that is not JSON, or breaks off. */
+  malformed: "garbage" | "cut" | null;
   /** Every event the gateway sent on any sideband or primary socket, in order. */
   received: Array<Record<string, unknown>>;
   attachCount: () => number;
@@ -104,6 +106,8 @@ export interface FakeOpenAI {
   primaryStatus: number;
   /** When set, `session.start` is answered with this error and the socket closes. */
   startError?: Record<string, unknown>;
+  /** OpenAI ends the session as it starts: `session.closed` right behind `session.started`. */
+  endAfterStart: boolean;
   /** Sends to the socket that connected last, sideband or primary. */
   emit: (event: Record<string, unknown>) => void;
   dropSocket: () => void;
@@ -131,10 +135,12 @@ export async function startFakeOpenAI(): Promise<FakeOpenAI> {
     transcriptionStatus: 200,
     speech: [],
     speechStatus: 200,
+    malformed: null,
     received: [],
     attachCount: () => attaches,
     starts: [],
     primaryStatus: 101,
+    endAfterStart: false,
     emit: (event) => socket?.send(JSON.stringify(event)),
     dropSocket: () => socket?.terminate(),
     createStatus: 201,
@@ -150,6 +156,20 @@ export async function startFakeOpenAI(): Promise<FakeOpenAI> {
     response
       .writeHead(status, { "content-type": "application/json" })
       .end(JSON.stringify({ error: { message: `failed with ${status}` } }));
+  /** A 200 with `body`, or, when `malformed` says so, one that is not JSON or breaks off. */
+  const ok = (response: ServerResponse, body: unknown) => {
+    if (fake.malformed === "garbage") {
+      response.writeHead(200, { "content-type": "application/json" }).end("<html>oops</html>");
+      return;
+    }
+    if (fake.malformed === "cut") {
+      response.writeHead(200, { "content-type": "application/json", "content-length": "1000" });
+      response.write(JSON.stringify(body).slice(0, 10));
+      setTimeout(() => response.socket?.destroy(), 10);
+      return;
+    }
+    response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(body));
+  };
   const server = createServer(async (request: IncomingMessage, response: ServerResponse) => {
     if (
       request.method === "POST" &&
@@ -171,11 +191,7 @@ export async function startFakeOpenAI(): Promise<FakeOpenAI> {
         return;
       }
       const { output } = await fake.respond(body);
-      response
-        .writeHead(200, { "content-type": "application/json" })
-        .end(
-          JSON.stringify({ id: `resp_${index}`, object: "response", status: "completed", output }),
-        );
+      ok(response, { id: `resp_${index}`, object: "response", status: "completed", output });
       return;
     }
     if (request.method === "POST" && request.url === "/v1/audio/transcriptions") {
@@ -198,9 +214,7 @@ export async function startFakeOpenAI(): Promise<FakeOpenAI> {
         fail(response, fake.transcriptionStatus);
         return;
       }
-      response
-        .writeHead(200, { "content-type": "application/json" })
-        .end(JSON.stringify({ text: fake.transcript, usage: { type: "duration", seconds: 2 } }));
+      ok(response, { text: fake.transcript, usage: { type: "duration", seconds: 2 } });
       return;
     }
     if (request.method === "POST" && request.url === "/v1/audio/speech") {
@@ -291,6 +305,9 @@ export async function startFakeOpenAI(): Promise<FakeOpenAI> {
               return;
             }
             const id = `live_${++counter}`;
+            // Corked, so that both events arrive in one read when the session ends at once.
+            const tcp = (ws as unknown as { _socket: import("node:net").Socket })._socket;
+            tcp.cork();
             // As OpenAI does: the resolved configuration comes back whole.
             ws.send(
               JSON.stringify({
@@ -299,6 +316,18 @@ export async function startFakeOpenAI(): Promise<FakeOpenAI> {
                 session: { ...event.session, id, status: "active" },
               }),
             );
+            if (fake.endAfterStart) {
+              ws.send(
+                JSON.stringify({
+                  type: "session.closed",
+                  event_id: `evt_closed_${id}`,
+                  reason: "server_error",
+                  usage: { seconds: 0 },
+                }),
+              );
+              setTimeout(() => ws.close(1000), 5);
+            }
+            tcp.uncork();
           }
           closeOnRequest(ws, event);
         });
@@ -350,6 +379,8 @@ export interface FakeT3 {
   streams: Map<string, Array<{ cursor: unknown; response: ServerResponse }>>;
   status: number;
   sseResponses: boolean;
+  /** How long `tools/list` takes to answer. */
+  listDelayMs: number;
   /** Sign-in: codes a pairing decision accepts, and what was issued and revoked. */
   signIn: {
     codes: Set<string>;
@@ -429,6 +460,7 @@ export async function startFakeT3(): Promise<FakeT3> {
     calls: [],
     streams: new Map(),
     status: 200,
+    listDelayMs: 0,
     sseResponses: false,
     signIn: { codes: new Set(), approvals: [], issued: [], revoked: [] },
     push: (name, data, cursor) => {
@@ -544,6 +576,7 @@ export async function startFakeT3(): Promise<FakeT3> {
     };
     switch (message.method) {
       case "tools/list": {
+        if (fake.listDelayMs) await sleep(fake.listDelayMs);
         const cursor = message.params.cursor as string | undefined;
         const half = Math.ceil(fake.tools.length / 2);
         await reply(

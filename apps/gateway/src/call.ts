@@ -530,15 +530,15 @@ export class CallSession {
     this.send({ type: "response.create", event_id: this.eventId("run") });
   }
 
-  /** A relay client's stream of frames; a new one replaces the one before. */
+  /** A relay client's stream of frames, opening with the call's state; it replaces the one before. */
   relayStream(): ReadableStream<Uint8Array> {
     if (!this.relay) throw new Error("Not a relay call.");
-    return this.relay.attach();
+    return this.relay.attach({ type: "call", callId: this.callId, state: this.state });
   }
 
-  /** A chunk of a relay client's microphone, numbered from 0. */
-  relayAudio(seq: number, chunk: Uint8Array): void {
-    this.relay?.audio(seq, chunk);
+  /** A chunk of a relay client's microphone, numbered from 0; false if its number is refused. */
+  relayAudio(seq: number, chunk: Uint8Array): boolean {
+    return this.relay?.audio(seq, chunk) ?? true;
   }
 
   /** Gateway events a relay client gets on its stream: tool activity and notices. */

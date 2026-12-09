@@ -227,50 +227,60 @@ export class CallGate implements ConfirmGate {
   }
 }
 
-/** How long a refusal in a turn waits for the user's answer before it must be asked again. */
+/** How long the question a turn's reply asked waits for the request that answers it. */
 export const TURN_REFUSAL_TTL_MS = 5 * 60_000;
 
 /**
- * The gate of one device's turns. A refusal is answered by a later turn from the same device, and
- * only once the reply of the turn that was refused reached the user: that reply asked. Inside one
- * turn only the model could have "answered", so a retry there is refused again.
+ * The gate of one device's turns. A call refused in turn T is confirmed only in the request that
+ * answers T: the client names T in `answers`, the `turnId` of the reply it showed or spoke to the
+ * user. And only if T's reply reached a client still connected, so that the question was asked.
+ * The answering request uses T's refusals up whether or not it makes the call: after "No, leave
+ * it", nothing confirms that call again. A request that answers nothing confirms nothing.
  */
-export class TurnGate implements ConfirmGate {
-  private readonly refusals = new Map<string, { turn: number; at: number; asked: boolean }>();
-  private turn = 0;
+export class TurnGate {
+  /** What each turn refused, once its reply was delivered, by turn id. */
+  private readonly questions = new Map<string, { keys: Set<string>; at: number }>();
   private readonly now: () => number;
 
   constructor(now: () => number = Date.now) {
     this.now = now;
   }
 
-  /** A new turn from this device begins. */
-  begin(): void {
-    this.turn += 1;
-    for (const [key, refusal] of this.refusals)
-      if (this.now() - refusal.at > TURN_REFUSAL_TTL_MS) this.refusals.delete(key);
+  /** A turn begins, answering `answers` when the client named one of this device's turns. */
+  begin(answers: string | undefined): TurnConfirm {
+    for (const [turnId, question] of this.questions)
+      if (this.now() - question.at > TURN_REFUSAL_TTL_MS) this.questions.delete(turnId);
+    if (answers === undefined) return new TurnConfirm(new Set());
+    const question = this.questions.get(answers);
+    this.questions.delete(answers);
+    return new TurnConfirm(new Set(question?.keys));
   }
 
-  /** The current turn's reply went back to the user, so what it refused has been asked. */
-  asked(): void {
-    for (const refusal of this.refusals.values())
-      if (refusal.turn === this.turn) refusal.asked = true;
+  /** Turn `turnId`'s reply reached a client still connected: what it refused has been asked. */
+  delivered(turnId: string, turn: TurnConfirm): void {
+    if (turn.refusals.size)
+      this.questions.set(turnId, { keys: new Set(turn.refusals), at: this.now() });
+  }
+}
+
+/**
+ * One turn's side of the gate: the calls its request may confirm, each once, and the calls it
+ * refuses. Inside one turn only the model could have "answered", so a retry there is refused again.
+ */
+export class TurnConfirm implements ConfirmGate {
+  readonly refusals = new Set<string>();
+  private readonly answerable: Set<string>;
+
+  constructor(answerable: Set<string>) {
+    this.answerable = answerable;
   }
 
   confirmed(key: string): boolean {
-    const refusal = this.refusals.get(key);
-    if (
-      !refusal?.asked ||
-      refusal.turn >= this.turn ||
-      this.now() - refusal.at > TURN_REFUSAL_TTL_MS
-    )
-      return false;
-    this.refusals.delete(key);
-    return true;
+    return this.answerable.delete(key);
   }
 
   refused(key: string): void {
-    this.refusals.set(key, { turn: this.turn, at: this.now(), asked: false });
+    this.refusals.add(key);
   }
 }
 

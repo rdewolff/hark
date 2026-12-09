@@ -94,6 +94,24 @@ async function post(
 }
 
 /**
+ * A successful answer's JSON. A body that is not JSON, or breaks off, is OpenAI failing; the
+ * caller's deadline still passes through as it is.
+ */
+async function readJson(response: Response, what: string): Promise<unknown> {
+  try {
+    return await response.json();
+  } catch (error) {
+    const name = (error as Error).name;
+    if (name === "AbortError" || name === "TimeoutError") throw error;
+    throw new OpenAIError(
+      `OpenAI's ${what} answer could not be read: ${(error as Error).message}`,
+      "turn_failed",
+      response.status,
+    );
+  }
+}
+
+/**
  * A file name and type that let OpenAI identify the recording, which it requires. The bytes decide
  * where they can: `audio/aac` is often an MPEG-4 file, and the content type a client sends is a
  * label, not a guarantee.
@@ -133,8 +151,8 @@ export async function transcribe(
     // A recording OpenAI cannot read is the client's to fix.
     badRequest: "bad_request",
   });
-  const body = (await response.json()) as { text?: unknown };
-  return typeof body.text === "string" ? body.text : "";
+  const body = (await readJson(response, "transcription")) as { text?: unknown } | null;
+  return typeof body?.text === "string" ? body.text : "";
 }
 
 export interface ResponseItem {
@@ -154,8 +172,11 @@ export async function respond(
     // A request OpenAI refuses (a tool schema, a model name) is not the client's to fix.
     badRequest: "turn_failed",
   });
-  const result = (await response.json()) as { id?: unknown; output?: unknown };
-  if (typeof result.id !== "string" || !Array.isArray(result.output))
+  const result = (await readJson(response, "Responses")) as {
+    id?: unknown;
+    output?: unknown;
+  } | null;
+  if (typeof result?.id !== "string" || !Array.isArray(result.output))
     throw new OpenAIError("OpenAI's answer had no id or output.", "turn_failed", response.status);
   return { id: result.id, output: result.output as ResponseItem[] };
 }
