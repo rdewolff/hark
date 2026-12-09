@@ -1,5 +1,11 @@
 import { randomBytes } from "node:crypto";
-import type { GatewayHost, GatewaySnapshot, NoticeCode, TurnResult } from "@hark/core/wire";
+import type {
+  GatewayHost,
+  GatewaySnapshot,
+  NoticeCode,
+  RelayCallResult,
+  TurnResult,
+} from "@hark/core/wire";
 
 import { describeNotice } from "@hark/core/messages";
 
@@ -10,6 +16,7 @@ import { type LiveEndpoint, LiveError, safetyIdentifier } from "./live.ts";
 import { log } from "./log.ts";
 import { Milestones } from "./milestones.ts";
 import { OpenAIError, speechVoice, synthesize, transcribe } from "./openai.ts";
+import { RELAY_AUDIO, type RELAY_TIMING } from "./relay.ts";
 import {
   type Config,
   CredentialStore,
@@ -94,6 +101,8 @@ export interface GatewayOptions {
   callTiming?: CallDeps["timing"];
   /** Test hook: replaces turn timings. */
   turnTiming?: Partial<typeof TURN_TIMING>;
+  /** Test hook: replaces relay call timings. */
+  relayTiming?: Partial<typeof RELAY_TIMING>;
 }
 
 export type { GatewaySnapshot } from "@hark/core/wire";
@@ -181,6 +190,8 @@ export class Gateway {
     });
     this.hub.subscribe((event) => {
       if (event.type === "threads") this.call?.recheckStandby();
+      // A relay client reads these on its call's stream, with no second connection.
+      if (event.type === "tool" || event.type === "notice") this.call?.relayHub(event);
     });
   }
 
@@ -558,10 +569,35 @@ export class Gateway {
       void this.call.close("revoked");
   }
 
+  /** A WebRTC call from the client's SDP offer: the audio goes client ↔ OpenAI. */
   startCall(sdp: string, deviceId: string): Promise<{ callId: string; sdp: string }> {
-    const run = this.setup.then(() => this.setUpCall(sdp, deviceId));
-    this.setup = run.catch(() => undefined);
-    return run;
+    return this.queueSetup(async () => {
+      if (!sdp.trim()) throw new GatewayError("bad_request", "An SDP offer is required.", 400);
+      let answer = "";
+      const call = await this.setUpCall(deviceId, async (deps) => {
+        const started = await CallSession.start(deps, sdp);
+        answer = started.sdp;
+        return started.call;
+      });
+      return { callId: call.callId, sdp: answer };
+    });
+  }
+
+  /**
+   * A relay call (experimental): its audio passes through the gateway, for a client without
+   * WebRTC. Otherwise it is a call like any other, and takes over from one as any other does.
+   */
+  startRelayCall(deviceId: string): Promise<RelayCallResult> {
+    return this.queueSetup(async () => {
+      const call = await this.setUpCall(deviceId, (deps) => CallSession.startRelay(deps));
+      return { callId: call.callId, audio: RELAY_AUDIO };
+    });
+  }
+
+  private queueSetup<T>(run: () => Promise<T>): Promise<T> {
+    const next = this.setup.then(run);
+    this.setup = next.catch(() => undefined);
+    return next;
   }
 
   /** T3's tools, or the error a client is given when T3 Code cannot provide them. */
@@ -576,8 +612,10 @@ export class Gateway {
     }
   }
 
-  private async setUpCall(sdp: string, deviceId: string): Promise<{ callId: string; sdp: string }> {
-    if (!sdp.trim()) throw new GatewayError("bad_request", "An SDP offer is required.", 400);
+  private async setUpCall(
+    deviceId: string,
+    create: (deps: CallDeps) => Promise<CallSession>,
+  ): Promise<CallSession> {
     const apiKey = this.openaiKey();
     const tools = await this.listTools();
     const policy = toolPolicy(this.config.tools);
@@ -587,71 +625,91 @@ export class Gateway {
 
     let call: CallSession;
     try {
-      call = await CallSession.start(
-        {
-          endpoint: { apiKey, baseUrl: this.config.live.baseUrl },
-          config: this.config,
-          tools: backendTools(tools, policy),
-          policy,
-          input,
-          safetyId: safetyIdentifier(deviceId),
-          ...(this.options.fetchImpl ? { fetchImpl: this.options.fetchImpl } : {}),
-          ...(this.options.callTiming ? { timing: this.options.callTiming } : {}),
-          callTool: (name, args) => this.t3().callTool(name, args),
-          onState: (callId, state, detail) =>
-            this.hub.emit({ type: "call", callId, state, ...detail }),
-          onStarted: (started) => {
-            // The opening context carried the seeded items; anything that arrived while the call
-            // was connecting is said now instead.
-            const inbox = this.store.state.inbox;
-            if (!inbox.length) return;
-            for (const item of inbox) if (!seeded.has(key(item))) started.announce(item.text);
-            this.store.state.inbox = [];
-            this.store.save();
-            this.hub.emit({ type: "inbox", inbox: [] });
-          },
-          onTurn: (turn) => {
-            if (!this.config.history) return;
-            this.store.state.turns.push(turn);
-            this.store.save();
-          },
-          onToolActivity: (name, state) => this.hub.emit({ type: "tool", name, state }),
-          onToolResult: (name, args, result) => this.threads.onToolResult(name, args, result),
-          onNotice: (level, text) => this.hub.emit({ type: "notice", level, text }),
-          onAuthExpired: () => this.authExpired(),
-          onClosed: ({ unsent, ...summary }) => {
-            this.store.state.usage.push(summary);
-            this.store.save();
-            if (this.call?.callId === summary.callId) {
-              this.call = undefined;
-              this.callDevice = undefined;
-            }
-            // Announcements the call never got to say are kept for the next one.
-            for (const text of unsent) this.deliver(text);
-          },
-          hasRunningWork: () => this.threads.hasRunning(),
+      call = await create({
+        endpoint: { apiKey, baseUrl: this.config.live.baseUrl },
+        config: this.config,
+        tools: backendTools(tools, policy),
+        policy,
+        input,
+        safetyId: safetyIdentifier(deviceId),
+        ...(this.options.fetchImpl ? { fetchImpl: this.options.fetchImpl } : {}),
+        ...(this.options.callTiming ? { timing: this.options.callTiming } : {}),
+        ...(this.options.relayTiming ? { relayTiming: this.options.relayTiming } : {}),
+        callTool: (name, args) => this.t3().callTool(name, args),
+        onState: (callId, state, detail) =>
+          this.hub.emit({ type: "call", callId, state, ...detail }),
+        onStarted: (started) => {
+          // The opening context carried the seeded items; anything that arrived while the call
+          // was connecting is said now instead.
+          const inbox = this.store.state.inbox;
+          if (!inbox.length) return;
+          for (const item of inbox) if (!seeded.has(key(item))) started.announce(item.text);
+          this.store.state.inbox = [];
+          this.store.save();
+          this.hub.emit({ type: "inbox", inbox: [] });
         },
-        sdp,
-      );
+        onTurn: (turn) => {
+          if (!this.config.history) return;
+          this.store.state.turns.push(turn);
+          this.store.save();
+        },
+        onToolActivity: (name, state) => this.hub.emit({ type: "tool", name, state }),
+        onToolResult: (name, args, result) => this.threads.onToolResult(name, args, result),
+        onNotice: (level, text) => this.hub.emit({ type: "notice", level, text }),
+        onAuthExpired: () => this.authExpired(),
+        onClosed: ({ unsent, ...summary }) => {
+          this.store.state.usage.push(summary);
+          this.store.save();
+          if (this.call?.callId === summary.callId) {
+            this.call = undefined;
+            this.callDevice = undefined;
+          }
+          // Announcements the call never got to say are kept for the next one.
+          for (const text of unsent) this.deliver(text);
+        },
+        hasRunningWork: () => this.threads.hasRunning(),
+      });
     } catch (error) {
       if (error instanceof LiveError) {
         throw new GatewayError(error.code, error.message, error.code === "openai_auth" ? 503 : 502);
       }
       throw error;
     }
+    // A relay session can end as it starts (OpenAI closed its socket): the open call stays.
+    if (!call.isOpen)
+      throw new GatewayError("live_rejected", "OpenAI ended the voice session as it started.", 502);
     // One call at a time: the old one ends only once its replacement exists.
     const previous = this.call;
     this.call = call;
     this.callDevice = deviceId;
     if (previous?.isOpen) void previous.close("replaced");
     this.hub.emit({ type: "call", callId: call.callId, state: call.state });
-    return { callId: call.callId, sdp: call.answerSdp };
+    return call;
   }
 
   private openCall(callId: string): CallSession {
     if (!this.call?.isOpen || this.call.callId !== callId)
       throw new GatewayError("not_found", "No such call.", 404);
     return this.call;
+  }
+
+  private relayCall(callId: string): CallSession {
+    const call = this.openCall(callId);
+    if (call.transport !== "relay") throw new GatewayError("not_found", "No such relay call.", 404);
+    return call;
+  }
+
+  /** The frames of a relay call; a new stream replaces the one before. */
+  relayStream(callId: string): ReadableStream<Uint8Array> {
+    return this.relayCall(callId).relayStream();
+  }
+
+  relayAudio(callId: string, seq: number, chunk: Uint8Array): void {
+    this.relayCall(callId).relayAudio(seq, chunk);
+  }
+
+  muteRelay(callId: string, muted: boolean): void {
+    this.relayCall(callId).mute(muted);
   }
 
   sendText(callId: string, text: string): void {

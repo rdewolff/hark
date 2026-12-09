@@ -95,9 +95,16 @@ export interface FakeOpenAI {
   transcriptionStatus: number;
   speech: Array<{ body: Record<string, unknown>; headers: IncomingMessage["headers"] }>;
   speechStatus: number;
-  /** Every event the gateway sent on any sideband, in order. */
+  /** Every event the gateway sent on any sideband or primary socket, in order. */
   received: Array<Record<string, unknown>>;
   attachCount: () => number;
+  /** The relay calls' primary sockets (`wss://…/v1/live/sessions`), as they started. */
+  starts: Array<{ session: Record<string, any>; headers: IncomingMessage["headers"] }>;
+  /** The upgrade's answer to a primary socket: 101, or a status that refuses it. */
+  primaryStatus: number;
+  /** When set, `session.start` is answered with this error and the socket closes. */
+  startError?: Record<string, unknown>;
+  /** Sends to the socket that connected last, sideband or primary. */
   emit: (event: Record<string, unknown>) => void;
   dropSocket: () => void;
   createStatus: number;
@@ -126,6 +133,8 @@ export async function startFakeOpenAI(): Promise<FakeOpenAI> {
     speechStatus: 200,
     received: [],
     attachCount: () => attaches,
+    starts: [],
+    primaryStatus: 101,
     emit: (event) => socket?.send(JSON.stringify(event)),
     dropSocket: () => socket?.terminate(),
     createStatus: 201,
@@ -246,11 +255,57 @@ export async function startFakeOpenAI(): Promise<FakeOpenAI> {
     response.writeHead(404).end();
   });
   const wss = new WebSocketServer({ noServer: true });
+  const closeOnRequest = (ws: WebSocket, event: Record<string, unknown>) => {
+    if (event.type !== "session.close" || !fake.autoClose) return;
+    ws.send(
+      JSON.stringify({
+        type: "session.closed",
+        event_id: `evt_closed_${Date.now()}`,
+        reason: "close_requested",
+        usage: { seconds: 42 },
+      }),
+    );
+    setTimeout(() => ws.close(1000), 5);
+  };
   server.on("upgrade", (request, upgradeSocket, head) => {
-    if (
-      !/^\/v1\/live\/sessions\/[^/]+\/attach$/.test(request.url ?? "") ||
-      request.headers.authorization !== "Bearer sk-test"
-    ) {
+    const authorized = request.headers.authorization === "Bearer sk-test";
+    if (request.url === "/v1/live/sessions") {
+      // The primary socket, as a relay call opens it: refused with a status the client can read.
+      const status = authorized ? fake.primaryStatus : 401;
+      if (status !== 101) {
+        upgradeSocket.end(`HTTP/1.1 ${status} Refused\r\nContent-Length: 0\r\n\r\n`);
+        return;
+      }
+      wss.handleUpgrade(request, upgradeSocket, head, (ws) => {
+        socket = ws;
+        ws.on("message", (data) => {
+          const event = JSON.parse(data.toString()) as Record<string, any>;
+          fake.received.push(event);
+          if (event.type === "session.start") {
+            fake.starts.push({ session: event.session, headers: request.headers });
+            if (fake.startError) {
+              ws.send(
+                JSON.stringify({ type: "error", event_id: "evt_err", error: fake.startError }),
+              );
+              setTimeout(() => ws.close(1008), 5);
+              return;
+            }
+            const id = `live_${++counter}`;
+            // As OpenAI does: the resolved configuration comes back whole.
+            ws.send(
+              JSON.stringify({
+                type: "session.started",
+                event_id: `evt_started_${id}`,
+                session: { ...event.session, id, status: "active" },
+              }),
+            );
+          }
+          closeOnRequest(ws, event);
+        });
+      });
+      return;
+    }
+    if (!/^\/v1\/live\/sessions\/[^/]+\/attach$/.test(request.url ?? "") || !authorized) {
       upgradeSocket.destroy();
       return;
     }
@@ -260,17 +315,7 @@ export async function startFakeOpenAI(): Promise<FakeOpenAI> {
       ws.on("message", (data) => {
         const event = JSON.parse(data.toString()) as Record<string, unknown>;
         fake.received.push(event);
-        if (event.type === "session.close" && fake.autoClose) {
-          ws.send(
-            JSON.stringify({
-              type: "session.closed",
-              event_id: `evt_closed_${Date.now()}`,
-              reason: "close_requested",
-              usage: { seconds: 42 },
-            }),
-          );
-          setTimeout(() => ws.close(1000), 5);
-        }
+        closeOnRequest(ws, event);
       });
     });
   });

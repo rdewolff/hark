@@ -50,6 +50,8 @@ export type {
 } from "./wire.ts";
 export type { TurnAudioType, TurnResult } from "./wire.ts";
 export { TURN_AUDIO_MAX_BYTES, TURN_AUDIO_TYPES, TURN_TEXT_MAX_CHARS } from "./wire.ts";
+export type { RelayAudio, RelayCallRequest, RelayCallResult } from "./wire.ts";
+export { RELAY_FRAME } from "./wire.ts";
 export type {
   BootState,
   CallCommand,

@@ -265,7 +265,7 @@ xcodebuild -exportArchive -archivePath build/Hark.xcarchive -exportPath build/ex
 ## Privacy and security
 
 - On a call from the browser or the phone app, your audio goes from your device straight to OpenAI, under your API account and OpenAI's terms. It does not pass through the gateway.
-- A request recorded on a watch is different: the recording passes through the gateway, in memory, on its way to OpenAI's transcription, and its spoken answer comes back the same way. The gateway never writes audio to disk or logs it.
+- A watch can't reach OpenAI that way, so its audio passes through the gateway, in memory: a request recorded on the watch on its way to OpenAI's transcription, its spoken answer on the way back, and both directions of a call made from the watch (experimental). The gateway never writes audio to disk or logs it.
 - The OpenAI key and the T3 sign-in stay on the gateway machine. The desktop app seals them with the system keychain (macOS) or DPAPI (Windows) in `~/.hark/vault.json`; the command line keeps them in `~/.hark/credentials.json` (mode 600). Devices hold only their own token, stored hashed on the gateway.
 - The gateway listens on localhost by default and refuses cross-site requests. Don't expose it to the internet: a device token would be the only thing protecting T3 Code.
 - `~/.hark/state.json` keeps the last 40 turns of conversation, the thread cards and call durations.

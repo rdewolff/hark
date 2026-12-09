@@ -147,6 +147,44 @@ export interface TurnResult {
 }
 
 // ---------------------------------------------------------------------------
+// Relay calls (experimental): a live call whose audio passes through the gateway over plain HTTPS,
+// for a client without WebRTC (the watch).
+
+/** A relay call's audio, both ways: 16-bit little-endian PCM, mono, 16 kHz. */
+export interface RelayAudio {
+  format: "pcm16";
+  rate: 16000;
+}
+
+/** `POST /v1/calls` for a relay call. A body of `{ sdp }` still starts a WebRTC call. */
+export interface RelayCallRequest {
+  transport: "relay";
+  audio: RelayAudio;
+}
+
+export interface RelayCallResult {
+  callId: string;
+  audio: RelayAudio;
+}
+
+/**
+ * Frame types of `GET /v1/calls/:id/stream`. A frame is 1 byte of type, 4 bytes of payload length
+ * (unsigned, big-endian), then the payload. Clients skip types they do not know.
+ */
+export const RELAY_FRAME = {
+  /** PCM16 little-endian, mono, 16 kHz: the voice, to be played in order. */
+  audio: 0x01,
+  /** UTF-8 JSON: one GPT-Live session event, as a WebRTC client reads it from the data channel. */
+  session: 0x02,
+  /** UTF-8 JSON: a `HubEvent`: `call` for this call, `tool`, `notice`. */
+  hub: 0x03,
+  /** No payload: drop the voice's audio not played yet (the user interrupted). */
+  flush: 0x04,
+  /** No payload: sent when nothing else was sent for 5 seconds. */
+  keepalive: 0x05,
+} as const;
+
+// ---------------------------------------------------------------------------
 // Admin API (`/v1/admin/*`): answered only to the desktop app's own window.
 
 export type ListenError = "in_use" | "denied" | "unavailable" | null;

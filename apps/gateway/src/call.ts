@@ -1,14 +1,19 @@
 import { randomBytes } from "node:crypto";
+import type { HubEvent } from "@hark/core/wire";
 
-import { createSession, type LiveEndpoint, type LiveEvent, Sideband } from "./live.ts";
+import { createSession, type LiveEndpoint, type LiveEvent, LiveSocket } from "./live.ts";
 import { log } from "./log.ts";
 import { backendPrompt, livePrompt } from "./prompts.ts";
+import { RELAY_AUDIO, RELAY_TIMING, RelayLink } from "./relay.ts";
 import type { Config, Turn } from "./state.ts";
 import type { McpCallResult } from "./t3.ts";
 import { type BackendTool, CallGate, type ToolPolicy, ToolRunner, truncate } from "./tools.ts";
 import { TurnBuilder } from "./turns.ts";
 
 export type CallState = "connecting" | "active" | "standby" | "closing" | "closed";
+
+/** How the call's audio travels: client ↔ OpenAI over WebRTC, or through the gateway (relay). */
+export type CallTransport = "webrtc" | "relay";
 
 export interface CallSummary {
   callId: string;
@@ -46,6 +51,7 @@ export interface CallDeps {
   hasRunningWork: () => boolean;
   /** Overridable for tests. */
   timing?: Partial<typeof DEFAULT_TIMING>;
+  relayTiming?: Partial<typeof RELAY_TIMING>;
 }
 
 export const DEFAULT_TIMING = {
@@ -70,14 +76,25 @@ export function sessionConfig(
   config: Config,
   tools: BackendTool[],
   input: LiveInputMessage[],
+  transport: CallTransport = "webrtc",
 ): Record<string, unknown> {
   return {
     model: config.live.model,
     instructions: livePrompt("Hark", config.instructions.live),
-    audio: { output: { voice: config.live.voice } },
+    audio:
+      transport === "relay"
+        ? {
+            // Only a WebSocket names its format; WebRTC negotiates one.
+            format: { type: "audio/pcm", rate: RELAY_AUDIO.rate },
+            output: { voice: config.live.voice },
+          }
+        : { output: { voice: config.live.voice } },
     input,
-    wake_policy: { type: "speech" },
-    idle_timeout_s: config.live.idleTimeoutS,
+    // Standby is documented for WebRTC sessions only, and `session.start` on a WebSocket has no
+    // such fields: a relay call's standby is the gateway's own (see `CallSession.heard`).
+    ...(transport === "webrtc"
+      ? { wake_policy: { type: "speech" }, idle_timeout_s: config.live.idleTimeoutS }
+      : {}),
     delegation: {
       type: "responses",
       responses: {
@@ -106,11 +123,15 @@ const ABANDONED = new Set(["response.failed", "response.cancelled"]);
 /** One voice call, from session creation to `session.closed`. */
 export class CallSession {
   readonly callId: string;
-  readonly answerSdp: string;
+  readonly transport: CallTransport;
   readonly startedAt = new Date().toISOString();
   state: CallState = "connecting";
 
-  private sideband: Sideband | undefined;
+  /** The sideband of a WebRTC call, or a relay call's own socket to OpenAI. */
+  private control: LiveSocket | undefined;
+  /** A relay call's client: its stream of frames and its microphone. */
+  private readonly relay: RelayLink | undefined;
+  private muted = false;
   private readonly timing: typeof DEFAULT_TIMING;
   private readonly runner: ToolRunner;
   private readonly turns: TurnBuilder;
@@ -129,14 +150,23 @@ export class CallSession {
   private closeWaiter: (() => void) | undefined;
   private readonly timers = new Set<ReturnType<typeof setTimeout>>();
   private standbyTimer: ReturnType<typeof setTimeout> | undefined;
+  private quietTimer: ReturnType<typeof setTimeout> | undefined;
 
   private readonly deps: CallDeps;
 
-  private constructor(deps: CallDeps, sessionId: string, answer: string) {
+  private constructor(deps: CallDeps, sessionId: string, socket?: LiveSocket) {
     this.deps = deps;
     this.callId = sessionId;
-    this.answerSdp = answer;
+    this.transport = socket ? "relay" : "webrtc";
     this.timing = { ...DEFAULT_TIMING, ...deps.timing };
+    if (socket) {
+      this.control = socket;
+      this.relay = new RelayLink({
+        onAudio: (chunk) => this.forwardAudio(chunk),
+        onLost: () => void this.close("connection_lost"),
+        ...(deps.relayTiming ? { timing: deps.relayTiming } : {}),
+      });
+    }
     this.turns = new TurnBuilder(
       (turn) => deps.onTurn(turn),
       (role, at) => {
@@ -160,7 +190,10 @@ export class CallSession {
   }
 
   /** Creates the Live session from the client's offer and starts attaching the sideband. */
-  static async start(deps: CallDeps, offerSdp: string): Promise<CallSession> {
+  static async start(
+    deps: CallDeps,
+    offerSdp: string,
+  ): Promise<{ call: CallSession; sdp: string }> {
     const created = await createSession(
       deps.endpoint,
       sessionConfig(deps.config, deps.tools, deps.input),
@@ -170,10 +203,43 @@ export class CallSession {
         ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
       },
     );
-    const call = new CallSession(deps, created.sessionId, created.sdp);
+    const call = new CallSession(deps, created.sessionId);
     log.info(`call ${call.callId} created`);
     call.armCallLimit();
     void call.attach(0);
+    return { call, sdp: created.sdp };
+  }
+
+  /**
+   * Starts a relay call on OpenAI's WebSocket, which carries the audio and is also the call's
+   * control connection: OpenAI's guide says to use the primary socket for events and commands when
+   * it streams the audio, so there is no sideband. Resolves once the session has started.
+   */
+  static async startRelay(deps: CallDeps): Promise<CallSession> {
+    let call: CallSession | undefined;
+    // Events up to `session.started` arrive before the call exists; it handles them first.
+    const early: LiveEvent[] = [];
+    let closed: [number, string] | undefined;
+    const { socket, sessionId } = await LiveSocket.start(
+      deps.endpoint,
+      sessionConfig(deps.config, deps.tools, deps.input, "relay"),
+      {
+        onEvent: (event) => {
+          if (call) call.handle(event);
+          else early.push(event);
+        },
+        onClose: (code, reason) => {
+          if (call) call.onControlClosed(code, reason);
+          else closed = [code, reason];
+        },
+      },
+      deps.safetyId ? { safetyId: deps.safetyId } : {},
+    );
+    call = new CallSession(deps, sessionId, socket);
+    log.info(`call ${call.callId} created (relay)`);
+    call.armCallLimit();
+    for (const event of early) call.handle(event);
+    if (closed) call.onControlClosed(...closed);
     return call;
   }
 
@@ -186,19 +252,25 @@ export class CallSession {
     return timer;
   }
 
+  private cancel(timer: ReturnType<typeof setTimeout> | undefined): void {
+    if (!timer) return;
+    clearTimeout(timer);
+    this.timers.delete(timer);
+  }
+
   private async attach(attempt: number): Promise<void> {
     if (this.finalized) return;
     try {
-      this.sideband = await Sideband.connect(this.deps.endpoint, this.callId, {
+      this.control = await LiveSocket.attach(this.deps.endpoint, this.callId, {
         onEvent: (event) => this.handle(event),
-        onClose: (code, reason) => this.onSidebandClosed(code, reason),
+        onClose: (code, reason) => this.onControlClosed(code, reason),
       });
       this.reattaching = false;
       if (this.finalized) {
-        this.sideband.close();
+        this.control.close();
         return;
       }
-      for (const event of this.outbox.splice(0)) this.sideband.send(event);
+      for (const event of this.outbox.splice(0)) this.control.send(event);
     } catch (error) {
       if (attempt + 1 < this.timing.reattachAttempts && !this.finalized) {
         await new Promise((resolve) =>
@@ -215,11 +287,17 @@ export class CallSession {
     }
   }
 
-  private onSidebandClosed(code: number, reason: string): void {
+  private onControlClosed(code: number, reason: string): void {
     if (this.finalized) return;
     if (this.closing) {
       // OpenAI closes the socket after session.closed; anything else is an unconfirmed end.
       this.finalize("closed", false);
+      return;
+    }
+    if (this.relay) {
+      // The socket carried the audio as well: there is no session left to reattach to.
+      log.warn(`call ${this.callId}: OpenAI's socket closed (${code} ${reason})`);
+      this.finalize("connection_lost", false);
       return;
     }
     log.warn(`call ${this.callId}: sideband closed (${code} ${reason}); reattaching`);
@@ -229,7 +307,7 @@ export class CallSession {
   }
 
   private send(event: Record<string, unknown>): void {
-    if (this.sideband?.send(event)) return;
+    if (this.control?.send(event)) return;
     this.outbox.push(event);
   }
 
@@ -240,21 +318,28 @@ export class CallSession {
   // -------------------------------------------------------------------------
   // Events from the session
 
-  /** Exposed for tests; production events arrive through the sideband. */
+  /** Exposed for tests; production events arrive through the control connection. */
   handle(event: LiveEvent): void {
     if (event.event_id) {
       if (this.seen.has(event.event_id)) return; // attach replays the last 3 seconds
       this.seen.add(event.event_id);
       if (this.seen.size > 5_000) this.seen.delete(this.seen.values().next().value as string);
     }
+    this.relay?.session(event);
     const now = Date.now();
     switch (event.type) {
       case "session.started":
         if (!this.sessionStarted) {
           this.sessionStarted = true;
           this.startedAtMs = now;
-          // With `wake_policy: speech` the session waits in standby until the user speaks.
-          this.setState("standby");
+          if (this.relay) {
+            // A WebSocket session listens from the start.
+            this.setState("active");
+            this.armQuiet();
+          } else {
+            // With `wake_policy: speech` the session waits in standby until the user speaks.
+            this.setState("standby");
+          }
           this.deps.onStarted(this);
           this.recheckStandby();
         }
@@ -269,9 +354,11 @@ export class CallSession {
         return;
       case "session.input_transcript.delta":
         if (typeof event.delta === "string") this.turns.push("user", event.delta, now);
+        this.heard();
         return;
       case "session.output_transcript.delta":
         if (typeof event.delta === "string") this.turns.push("assistant", event.delta, now);
+        this.heard();
         return;
       case "session.usage.updated": {
         const seconds = (event.usage as { seconds?: unknown } | undefined)?.seconds;
@@ -372,7 +459,40 @@ export class CallSession {
   private setState(state: CallState): void {
     if (this.state === state || this.state === "closing" || this.state === "closed") return;
     this.state = state;
-    this.deps.onState(this.callId, state);
+    this.emitState(state);
+  }
+
+  /** A relay client reads its call's state on its own stream, as other clients do on SSE. */
+  private emitState(state: CallState, detail?: { reason?: string; seconds?: number }): void {
+    this.deps.onState(this.callId, state, detail);
+    this.relay?.hub({ type: "call", callId: this.callId, state, ...detail });
+  }
+
+  // -------------------------------------------------------------------------
+  // A relay call's standby. GPT-Live documents standby for WebRTC only, so a relay session is
+  // billed as active throughout. The gateway still marks the call standby after `idleTimeoutS`
+  // without a transcript either way, and tells the client with the events a WebRTC client would
+  // get, so that the standby close (§5.7) ends a relay call left open as it ends any other.
+
+  private heard(): void {
+    if (!this.relay || this.closing) return;
+    if (this.state === "standby") {
+      this.clearStandbyTimer();
+      this.setState("active");
+      this.relay.session({ type: "session.resumed", event_id: this.eventId("resumed") });
+    }
+    this.armQuiet();
+  }
+
+  private armQuiet(): void {
+    this.cancel(this.quietTimer);
+    this.quietTimer = this.later(this.deps.config.live.idleTimeoutS * 1_000, () => {
+      this.quietTimer = undefined;
+      if (this.closing) return;
+      this.setState("standby");
+      this.relay?.session({ type: "session.paused", event_id: this.eventId("paused") });
+      this.recheckStandby();
+    });
   }
 
   // -------------------------------------------------------------------------
@@ -410,6 +530,44 @@ export class CallSession {
     this.send({ type: "response.create", event_id: this.eventId("run") });
   }
 
+  /** A relay client's stream of frames; a new one replaces the one before. */
+  relayStream(): ReadableStream<Uint8Array> {
+    if (!this.relay) throw new Error("Not a relay call.");
+    return this.relay.attach();
+  }
+
+  /** A chunk of a relay client's microphone, numbered from 0. */
+  relayAudio(seq: number, chunk: Uint8Array): void {
+    this.relay?.audio(seq, chunk);
+  }
+
+  /** Gateway events a relay client gets on its stream: tool activity and notices. */
+  relayHub(event: HubEvent): void {
+    this.relay?.hub(event);
+  }
+
+  /**
+   * Mutes a relay call's microphone at OpenAI, and stops sending it at all: what the user says
+   * while muted does not leave the gateway.
+   */
+  mute(muted: boolean): void {
+    if (this.closing || this.finalized) return;
+    this.muted = muted;
+    this.send({
+      type: muted ? "session.input_audio.mute" : "session.input_audio.unmute",
+      event_id: this.eventId("mute"),
+    });
+  }
+
+  private forwardAudio(chunk: Uint8Array): void {
+    if (this.muted || this.closing || this.finalized) return;
+    // Audio is never queued for a later socket: late speech is worse than lost speech.
+    this.control?.send({
+      type: "session.input_audio.append",
+      audio: Buffer.from(chunk).toString("base64"),
+    });
+  }
+
   /** Called by the gateway when watched threads change, so standby can close an idle call. */
   recheckStandby(): void {
     if (this.state !== "standby" || !this.sessionStarted || this.closing) return;
@@ -428,9 +586,7 @@ export class CallSession {
   }
 
   private clearStandbyTimer(): void {
-    if (!this.standbyTimer) return;
-    clearTimeout(this.standbyTimer);
-    this.timers.delete(this.standbyTimer);
+    this.cancel(this.standbyTimer);
     this.standbyTimer = undefined;
   }
 
@@ -460,9 +616,9 @@ export class CallSession {
     if (this.closing || this.finalized) return;
     this.closing = true;
     this.state = "closing";
-    this.deps.onState(this.callId, "closing", { reason });
+    this.emitState("closing", { reason });
     log.info(`call ${this.callId}: closing (${reason})`);
-    if (!this.sideband?.send({ type: "session.close", event_id: this.eventId("close") })) {
+    if (!this.control?.send({ type: "session.close", event_id: this.eventId("close") })) {
       this.finalize(reason, false);
       return;
     }
@@ -482,7 +638,7 @@ export class CallSession {
     for (const timer of this.timers) clearTimeout(timer);
     this.timers.clear();
     this.turns.flush();
-    this.sideband?.close();
+    this.control?.close();
     this.state = "closed";
     const unsent = this.outbox
       .filter((event) => String(event.event_id ?? "").startsWith(ANNOUNCE_PREFIX))
@@ -499,7 +655,9 @@ export class CallSession {
     log.info(
       `call ${this.callId}: closed (${reason}, ${this.seconds}s, ${confirmed ? "confirmed" : "unconfirmed"})`,
     );
-    this.deps.onState(this.callId, "closed", { reason, seconds: this.seconds });
+    this.emitState("closed", { reason, seconds: this.seconds });
+    // The relay client's stream ends after this call's `closed` event.
+    this.relay?.end();
     this.deps.onClosed(summary);
     this.closeWaiter?.();
   }

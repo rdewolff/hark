@@ -10,6 +10,7 @@ import {
   startCall,
 } from "../src/call.ts";
 import { relativeTime, toolLabel } from "../src/labels.ts";
+import { RELAY_FRAME } from "../src/wire.ts";
 
 describe("parsing", () => {
   it("splits SSE frames and keeps the remainder", () => {
@@ -117,6 +118,16 @@ describe("HarkApi", () => {
     await expect(api.clearInbox()).resolves.toBeUndefined();
     expect(calls).toEqual(["DELETE http://gw/v1/inbox"]);
     await expect(api.turn({ text: "x" })).rejects.toMatchObject({ code: "no_speech", status: 422 });
+  });
+
+  it("numbers relay frames as the contract does", () => {
+    expect(RELAY_FRAME).toEqual({
+      audio: 0x01,
+      session: 0x02,
+      hub: 0x03,
+      flush: 0x04,
+      keepalive: 0x05,
+    });
   });
 
   it("stores the token after pairing", async () => {

@@ -11,6 +11,7 @@ import { type AdminDeps, adminRoutes } from "./admin.ts";
 import { type Gateway, GatewayError, LOCAL_DEVICE, type TurnRequest } from "./gateway.ts";
 import type { HubEvent } from "./hub.ts";
 import { log } from "./log.ts";
+import { RELAY_AUDIO, RELAY_CHUNK } from "./relay.ts";
 import { type Device, VERSION } from "./state.ts";
 
 export interface AppOptions {
@@ -153,11 +154,90 @@ export function createApp(gateway: Gateway, options: AppOptions = {}): Hono<Env>
   app.get("/v1/state", (c) => c.json(gateway.snapshot()));
 
   app.post("/v1/calls", async (c) => {
-    const body = (await c.req.json().catch(() => ({}))) as { sdp?: unknown };
+    const body = (await c.req.json().catch(() => ({}))) as {
+      sdp?: unknown;
+      transport?: unknown;
+      audio?: unknown;
+    };
+    if (body.transport === "relay") {
+      const audio = body.audio as { format?: unknown; rate?: unknown } | undefined;
+      if (
+        audio !== undefined &&
+        (audio?.format !== RELAY_AUDIO.format || audio?.rate !== RELAY_AUDIO.rate)
+      )
+        return c.json(
+          errorBody(
+            "bad_request",
+            'A relay call\'s audio is { "format": "pcm16", "rate": 16000 }.',
+          ),
+          400,
+        );
+      return c.json(await gateway.startRelayCall(c.get("device").id), 201);
+    }
     if (typeof body.sdp !== "string")
       return c.json(errorBody("bad_request", "An SDP offer is required."), 400);
     const call = await gateway.startCall(body.sdp, c.get("device").id);
     return c.json(call, 201);
+  });
+
+  // A relay call's frames: one long response, until the call is over.
+  app.get("/v1/calls/:id/stream", (c) => {
+    const frames = gateway.relayStream(c.req.param("id"));
+    const token = (c.req.header("authorization") ?? "").slice(7).trim();
+    const trusted = isTrusted(c);
+    let checkedAt = Date.now();
+    // As on the event stream, a device revoked while connected loses the stream: checked at most
+    // once a second, and a keepalive comes at least every 5.
+    const guarded = frames.pipeThrough(
+      new TransformStream<Uint8Array, Uint8Array>({
+        transform(chunk, controller) {
+          if (!trusted && Date.now() - checkedAt > 1_000) {
+            checkedAt = Date.now();
+            if (!authenticate(gateway.credentials, token)) {
+              controller.terminate();
+              return;
+            }
+          }
+          controller.enqueue(chunk);
+        },
+      }),
+    );
+    return c.body(guarded, 200, { "content-type": "application/octet-stream" });
+  });
+
+  app.post("/v1/calls/:id/audio", async (c) => {
+    const seq = c.req.header("x-hark-seq") ?? "";
+    if (!/^\d{1,15}$/.test(seq))
+      return c.json(
+        errorBody("bad_request", "x-hark-seq numbers the chunks: 0 for the first, then +1."),
+        400,
+      );
+    const chunk = new Uint8Array(await c.req.arrayBuffer());
+    if (
+      chunk.length % 2 ||
+      chunk.length < RELAY_CHUNK.minBytes ||
+      chunk.length > RELAY_CHUNK.maxBytes
+    )
+      return c.json(
+        errorBody(
+          "bad_request",
+          "A chunk is 20 ms to 1 s of 16-bit PCM at 16 kHz: 640 to 32,000 bytes, an even number.",
+        ),
+        400,
+      );
+    gateway.relayAudio(c.req.param("id"), Number(seq), chunk);
+    return c.body(null, 204);
+  });
+
+  app.post("/v1/calls/:id/mute", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as { muted?: unknown };
+    if (typeof body.muted !== "boolean")
+      return c.json(
+        errorBody("bad_request", "{ muted: true } or { muted: false } is required."),
+        400,
+      );
+    gateway.muteRelay(c.req.param("id"), body.muted);
+    return c.body(null, 204);
   });
 
   app.post("/v1/calls/:id/text", async (c) => {
