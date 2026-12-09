@@ -3,6 +3,8 @@ import { activateKeepAwakeAsync, deactivateKeepAwake } from "expo-keep-awake";
 import { PermissionsAndroid, Platform } from "react-native";
 import InCallManager from "react-native-incall-manager";
 
+import { carPlayConnected } from "./carplay";
+
 const KEEP_AWAKE_TAG = "hark-call";
 
 type BackgroundServiceModule = typeof import("react-native-background-actions").default;
@@ -23,6 +25,11 @@ let releaseTask: (() => void) | undefined;
  * the screen on, and on Android start a microphone foreground service so the call survives the
  * screen locking or another app coming to the front. iOS keeps it alive through the `audio`
  * background mode and the active voice audio session.
+ *
+ * With CarPlay connected the call belongs in the car. InCallManager's "video" mode is iOS's video
+ * chat mode, which falls back to the loudspeaker; its "audio" mode is voice chat, the mode of phone
+ * and VoIP calls, which CarPlay routes to the car and which never picks the loudspeaker by itself.
+ * Either way the session is active from here to `afterCall` only, as CarPlay asks.
  */
 export async function beforeCall(): Promise<void> {
   if (Platform.OS === "android") {
@@ -37,7 +44,7 @@ export async function beforeCall(): Promise<void> {
     }
   }
   // InCallManager's "video" media type defaults to the speaker and still follows wired and Bluetooth headsets.
-  InCallManager.start({ media: "video", auto: true });
+  InCallManager.start({ media: (await carPlayConnected()) ? "audio" : "video", auto: true });
   await activateKeepAwakeAsync(KEEP_AWAKE_TAG).catch(() => undefined);
   const BackgroundService = backgroundService();
   if (BackgroundService && !BackgroundService.isRunning()) {

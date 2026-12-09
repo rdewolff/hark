@@ -9,6 +9,7 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import { Logo } from "./components/Logo";
 import { Rich } from "./components/Notices";
 import { Button, T } from "./components/ui";
+import { useCarPlayUnpaired } from "./carplay";
 import { useStartRequest } from "./startRequests";
 import type { Pairing } from "./storage";
 import { FONT, useTheme } from "./theme";
@@ -28,6 +29,7 @@ export function PairScreen({ onPaired }: { onPaired: (pairing: Pairing) => void 
   const handled = useRef(false);
   // Not paired: a tap on the widget ends here, and pairing afterwards must not start a call.
   useStartRequest({ paired: false, phase: "idle" }, () => undefined);
+  useCarPlayUnpaired();
 
   const pair = async (baseUrl: string, pairingCode: string) => {
     setBusy(true);

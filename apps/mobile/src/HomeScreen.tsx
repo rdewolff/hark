@@ -14,6 +14,7 @@ import {
 import { SafeAreaView } from "react-native-safe-area-context";
 
 import { afterCall, beforeCall } from "./callService";
+import { useCarPlay } from "./carplay";
 import { CallBar } from "./components/CallBar";
 import { Logo } from "./components/Logo";
 import { Notices, Rich } from "./components/Notices";
@@ -32,6 +33,8 @@ export function HomeScreen({ api, onUnpair }: { api: HarkApi; onUnpair: () => vo
   const call = useCall(gateway, nativeRtc, HOOKS);
   // A tap on the widget or the quick action starts the call, as the Call button below does.
   useStartRequest({ paired: true, phase: call.phase }, () => void call.start());
+  // The CarPlay screen shows this call, and opening Hark there starts one.
+  useCarPlay(gateway, call);
   const connected = gateway.connection === "connected";
   const signedIn = gateway.snapshot?.environment.signedIn ?? false;
   const host = gateway.snapshot?.environment.origin

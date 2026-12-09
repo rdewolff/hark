@@ -72,6 +72,8 @@ const config: ExpoConfig = {
       },
     ],
     "./plugins/with-call-service.js",
+    // The CarPlay scene; its entitlement only with HARK_CARPLAY_ENTITLEMENT=1 (SPEC-CARPLAY.md).
+    "./plugins/with-carplay.js",
     // The Home Screen widget: a Swift target in targets/widget.
     "@bacons/apple-targets",
     [
