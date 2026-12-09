@@ -74,6 +74,7 @@ flowchart LR
 - **The backend model** calls T3 Code's tools: the same tools T3 offers any outside agent, with their names and descriptions unchanged.
 - **`hark serve`** runs next to T3 Code. It holds the OpenAI key and the T3 sign-in, runs those tool calls against T3 on localhost, and follows T3's events so it can tell you when a thread finishes, fails, or asks you something.
 - **The apps** only carry your audio and show captions and thread cards. They hold no keys.
+- **A watch** has no WebRTC, so it holds no call of that kind. It sends one recorded or typed request to `hark serve`, through the iPhone app, and the same backend model and tools answer it ([Apple Watch](#apple-watch)).
 
 [SPEC.md](SPEC.md) has the full design, what has been verified, and the open questions.
 
@@ -299,7 +300,7 @@ pnpm evals                    # prompt evals against OpenAI (needs OPENAI_API_KE
 | `apps/gateway`  | `hark`: CLI, HTTP API, GPT-Live call loop, tool bridge, milestone follower             |
 | `apps/desktop`  | The macOS and Windows app: the gateway in Electron's main process, tray, installer     |
 | `apps/web`      | The browser app, built with T3 Code's colors and type                                  |
-| `apps/mobile`   | The iOS and Android app                                                                |
+| `apps/mobile`   | The iOS and Android app, with the CarPlay screen and the Apple Watch app               |
 | `packages/core` | Shared by both apps: wire types, API and event-stream client, WebRTC call, React hooks |
 | `evals`         | Conversations in, expected tool calls out, against T3's real tool schemas              |
 
