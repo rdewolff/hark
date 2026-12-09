@@ -148,8 +148,15 @@ function replyText(output: readonly ResponseItem[]): string {
     .join(" ");
 }
 
-/** The promise's value, or `undefined` once the deadline passes first. */
-async function beforeDeadline<T>(promise: Promise<T>, deadline: number): Promise<T | undefined> {
+/**
+ * The promise's value, or `undefined` once the deadline passes first. A failure before the
+ * deadline is thrown; one after it is nobody's to handle, and is dropped.
+ */
+export async function beforeDeadline<T>(
+  promise: Promise<T>,
+  deadline: number,
+): Promise<T | undefined> {
+  promise.catch(() => undefined);
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<undefined>((resolve) => {
     timer = setTimeout(() => resolve(undefined), Math.max(0, deadline - Date.now()));

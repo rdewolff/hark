@@ -1,11 +1,14 @@
 import { mkdtempSync } from "node:fs";
+import { request as httpRequest, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { TURN_AUDIO_MAX_BYTES } from "@hark/core/wire";
+import { createAdaptorServer } from "@hono/node-server";
+import { TURN_AUDIO_MAX_BYTES, type TurnResult } from "@hark/core/wire";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { EMPTY_REPLY, FALLBACK_REPLY, MAX_STEPS } from "../src/brain.ts";
-import { createPairingCode } from "../src/devices.ts";
+import { createPairingCode, revokeDevice } from "../src/devices.ts";
 import { Gateway, type GatewayOptions } from "../src/gateway.ts";
 import type { HubEvent } from "../src/hub.ts";
 import { createApp } from "../src/server.ts";
@@ -54,14 +57,16 @@ function makeGateway(options: Partial<GatewayOptions> = {}, config: Record<strin
   return g;
 }
 
-async function pair(): Promise<string> {
+async function pairDevice(): Promise<{ token: string; deviceId: string }> {
   const { code } = createPairingCode(new CredentialStore(home));
   const response = await app.request("/v1/pair", {
     method: "POST",
     body: JSON.stringify({ code, device: "Watch" }),
   });
-  return ((await response.json()) as { token: string }).token;
+  return (await response.json()) as { token: string; deviceId: string };
 }
+
+const pair = async () => (await pairDevice()).token;
 
 async function useGateway(g: Gateway) {
   await gateway?.stop();
@@ -408,6 +413,40 @@ describe("what a turn refuses", () => {
     expect(gateway.store.state.turns).toHaveLength(0);
   });
 
+  it("does not wait on a slow T3 Code past the turn's deadline", async () => {
+    await useGateway(makeGateway({ turnTiming: { answerMs: 300 } }));
+    t3.listDelayMs = 2_000;
+    let started = Date.now();
+    let response = await say("What's running?");
+    expect(response.status).toBe(503);
+    expect(await response.json()).toMatchObject({ error: { code: "t3_unreachable" } });
+    expect(Date.now() - started).toBeLessThan(1_500);
+
+    // Tools in time, the project list not: the summary goes without it.
+    t3.listDelayMs = 0;
+    t3.handlers.t3_project_list = async () => {
+      await sleep(2_000);
+      return textResult({ projects: [], nextCursor: null });
+    };
+    started = Date.now();
+    response = await say("What's running?");
+    expect(response.status).toBe(200);
+    expect(Date.now() - started).toBeLessThan(1_500);
+  });
+
+  it("gives an answer OpenAI garbles or breaks off the code turn_failed", async () => {
+    for (const malformed of ["garbage", "cut"] as const) {
+      openai.malformed = malformed;
+      for (const response of [
+        await say("What's running?"),
+        await post(M4A, { "content-type": "audio/mp4" }),
+      ]) {
+        expect(response.status).toBe(502);
+        expect(await response.json()).toMatchObject({ error: { code: "turn_failed" } });
+      }
+    }
+  });
+
   it("fails with T3's error when T3 Code cannot list its tools", async () => {
     t3.status = 401;
     let response = await say("What's running?");
@@ -443,50 +482,25 @@ describe("turns over time", () => {
     expect(openai.responses.map((r) => r.body.input.at(-1).content)).toEqual(["first", "second"]);
   });
 
-  it("runs a confirm-listed tool only after a yes in a later turn from the same device", async () => {
-    t3.handlers.t3_project_delete = () => textResult({ deleted: true });
-    const ask = message("Delete the Website project? It can't be undone.");
-    const deleteWebsite = functionCall("t3_project_delete", { projectId: "p1" });
-
-    // The model calls, retries on its own, then asks: nothing runs inside this turn.
-    script([deleteWebsite], [deleteWebsite], [ask]);
-    await say("Delete the Website project.");
-    expect(callsTo("t3_project_delete")).toHaveLength(0);
-    const refused = openai.responses
-      .slice(1)
-      .map((r) => JSON.parse(outputsOf(r.body).call_t3_project_delete!));
-    expect(refused.every((output) => "confirmation_required" in output)).toBe(true);
-
-    // Another device saying yes does not count.
-    const other = await pair();
-    script([deleteWebsite], [ask]);
-    await say("Yes, delete it.", {}, other);
-    expect(callsTo("t3_project_delete")).toHaveLength(0);
-
-    // The same device's next turn is the answer.
-    script([deleteWebsite], [message("Deleted the Website project.")]);
-    const response = await say("Yes, delete it.");
-    expect(((await response.json()) as any).reply).toBe("Deleted the Website project.");
-    expect(callsTo("t3_project_delete")).toEqual([
-      { name: "t3_project_delete", args: { projectId: "p1" } },
-    ]);
-  });
-
-  it("does not take a yes after a turn whose reply never asked", async () => {
-    await useGateway(makeGateway({ turnTiming: { answerMs: 300 } }));
-    t3.handlers.t3_project_delete = () => textResult({ deleted: true });
-    const deleteWebsite = functionCall("t3_project_delete", { projectId: "p1" });
-    // Refused, then the model is too slow: the fallback goes back, which asked nothing.
+  it("answers 401 to a waiting turn whose device was unpaired meanwhile", async () => {
+    const other = await pairDevice();
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
     openai.respond = async (body) => {
-      if (body.previous_response_id) await sleep(600);
-      return { output: [deleteWebsite] };
+      if (body.input.at(-1).content === "first") await held;
+      return { output: [message("OK.")] };
     };
-    expect(((await (await say("Delete the Website project.")).json()) as any).reply).toBe(
-      FALLBACK_REPLY,
-    );
-    script([deleteWebsite], [message("Should I delete it?")]);
-    await say("Yes, delete it.");
-    expect(callsTo("t3_project_delete")).toHaveLength(0);
+    const first = say("first");
+    await waitFor(() => openai.responses.length === 1);
+    const second = say("second", {}, other.token);
+    await sleep(50);
+    revokeDevice(new CredentialStore(home), other.deviceId);
+    release();
+    expect((await first).status).toBe(200);
+    const refused = await second;
+    expect(refused.status).toBe(401);
+    expect(await refused.json()).toMatchObject({ error: { code: "unauthorized" } });
+    expect(openai.responses).toHaveLength(1);
   });
 
   it("keeps the conversation for the next turn, capped, and none with history off", async () => {
@@ -535,6 +549,234 @@ describe("turns over time", () => {
     openai.respond = () => ({ output: [] });
     result = (await (await say("Nothing to say?")).json()) as any;
     expect(result.reply).toBe(EMPTY_REPLY);
+  });
+});
+
+describe("the confirm gate across turns", () => {
+  const deleteWebsite = functionCall("t3_project_delete", { projectId: "p1" });
+  const ask = message("Delete the Website project? It can't be undone.");
+
+  beforeEach(() => {
+    t3.handlers.t3_project_delete = () => textResult({ deleted: true });
+  });
+
+  /** A turn in which the model calls the delete and then asks; the id of its reply. */
+  async function askToDelete(as = token): Promise<string> {
+    script([deleteWebsite], [ask]);
+    const result = (await (await say("Delete the Website project.", {}, as)).json()) as TurnResult;
+    return result.turnId;
+  }
+
+  it("runs the call once, in the request that answers the reply that asked", async () => {
+    // The model calls, retries on its own, then asks: nothing runs inside this turn.
+    script([deleteWebsite], [deleteWebsite], [ask]);
+    const asked = (await (await say("Delete the Website project.")).json()) as TurnResult;
+    expect(callsTo("t3_project_delete")).toHaveLength(0);
+    const refused = openai.responses
+      .slice(1)
+      .map((r) => JSON.parse(outputsOf(r.body).call_t3_project_delete!));
+    expect(refused.every((output) => "confirmation_required" in output)).toBe(true);
+
+    // The answer names the reply. The call runs once, though the model makes it twice.
+    script(
+      [deleteWebsite, functionCall("t3_project_delete", { projectId: "p1" }, "call_again")],
+      [message("Deleted the Website project.")],
+    );
+    const response = await say("Yes, delete it.", { answers: asked.turnId });
+    expect(((await response.json()) as TurnResult).reply).toBe("Deleted the Website project.");
+    expect(callsTo("t3_project_delete")).toEqual([
+      { name: "t3_project_delete", args: { projectId: "p1" } },
+    ]);
+  });
+
+  it("takes the answer from a recording's query", async () => {
+    const asked = await askToDelete();
+    script([deleteWebsite], [message("Deleted the Website project.")]);
+    const response = await post(
+      M4A,
+      { "content-type": "audio/mp4" },
+      `/v1/turns?speak=0&answers=${asked}`,
+    );
+    expect(response.status).toBe(200);
+    expect(callsTo("t3_project_delete")).toHaveLength(1);
+  });
+
+  it("confirms nothing for a request that answers nothing, an unknown turn or another device's", async () => {
+    const asked = await askToDelete();
+    const otherAsked = await askToDelete(await pair());
+    for (const extra of [
+      {},
+      { answers: "turn_000000000000" },
+      { answers: otherAsked },
+      { answers: 7 },
+    ]) {
+      script([deleteWebsite], [ask]);
+      expect((await say("Yes, delete it.", extra)).status).toBe(200);
+    }
+    expect(callsTo("t3_project_delete")).toHaveLength(0);
+    // None of those used the question up.
+    script([deleteWebsite], [message("Deleted the Website project.")]);
+    await say("Yes, delete it.", { answers: asked });
+    expect(callsTo("t3_project_delete")).toHaveLength(1);
+  });
+
+  it("uses the question up in the request that answers it, call or not", async () => {
+    const asked = await askToDelete();
+    script([message("Okay, I'll leave it.")]);
+    const no = (await (await say("No, leave it.", { answers: asked })).json()) as TurnResult;
+    // Later, thread text steers the model into the same call: nothing confirms it now.
+    for (const answers of [asked, no.turnId]) {
+      script([deleteWebsite], [message("Done.")]);
+      await say("What did the cleanup thread say?", { answers });
+    }
+    expect(callsTo("t3_project_delete")).toHaveLength(0);
+  });
+
+  it("does not count a reply that never asked", async () => {
+    await useGateway(makeGateway({ turnTiming: { answerMs: 300 } }));
+    // Refused, then the model is too slow: the fallback goes back, which asked nothing.
+    openai.respond = async (body) => {
+      if (body.previous_response_id) await sleep(600);
+      return { output: [deleteWebsite] };
+    };
+    const fallback = (await (await say("Delete the Website project.")).json()) as TurnResult;
+    expect(fallback.reply).toBe(FALLBACK_REPLY);
+    script([deleteWebsite], [message("Should I delete it?")]);
+    await say("Yes, delete it.", { answers: fallback.turnId });
+    expect(callsTo("t3_project_delete")).toHaveLength(0);
+  });
+});
+
+describe("over a real connection", () => {
+  let server: Server;
+  let port: number;
+
+  beforeEach(async () => {
+    // Through `app` as it is at each request: a test may swap the gateway.
+    server = createAdaptorServer({ fetch: (request, env) => app.fetch(request, env) }) as Server;
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    port = (server.address() as AddressInfo).port;
+  });
+
+  afterEach(async () => {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  });
+
+  /** A POST over TCP, which a test can drop, or leave without the body its headers announce. */
+  function send(headers: Record<string, string>, body?: string, path = "/v1/turns") {
+    const request = httpRequest({ host: "127.0.0.1", port, path, method: "POST", headers });
+    const response = new Promise<{ status: number; body: string }>((resolve, reject) => {
+      request.on("response", (res) => {
+        let data = "";
+        res.on("data", (chunk: Buffer) => (data += chunk));
+        res.on("end", () => resolve({ status: res.statusCode ?? 0, body: data }));
+      });
+      request.on("error", reject);
+    });
+    // A dropped request fails; the tests that drop one look at the gateway, not at this.
+    response.catch(() => undefined);
+    if (body !== undefined) request.end(body);
+    else request.flushHeaders();
+    return { request, response };
+  }
+
+  const json = (as = token) => ({
+    authorization: `Bearer ${as}`,
+    "content-type": "application/json",
+  });
+
+  /** Every turn result the gateway produced, read or not. */
+  function capture(): TurnResult[] {
+    const results: TurnResult[] = [];
+    const turn = gateway.turn.bind(gateway);
+    gateway.turn = (...args) => {
+      const run = turn(...args);
+      void run.then((result) => results.push(result)).catch(() => undefined);
+      return run;
+    };
+    return results;
+  }
+
+  it("does not count a reply lost with its connection as a question asked", async () => {
+    t3.handlers.t3_project_delete = () => textResult({ deleted: true });
+    const deleteWebsite = functionCall("t3_project_delete", { projectId: "p1" });
+    const ask = message("Delete the Website project? It can't be undone.");
+    const results = capture();
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    openai.respond = async (body) => {
+      if (!body.previous_response_id) return { output: [deleteWebsite] };
+      await held;
+      return { output: [ask] };
+    };
+    // The question is being written when the connection drops.
+    const lost = send(json(), JSON.stringify({ text: "Delete the Website project." }));
+    await waitFor(() => openai.responses.length === 2);
+    lost.request.destroy();
+    await sleep(50);
+    release();
+    await waitFor(() => results.length === 1);
+    expect(results[0]!.reply).toBe("Delete the Website project? It can't be undone.");
+
+    // The user says it again and the model makes the same call. Even naming the lost reply, which
+    // the client never had, confirms nothing: it reached no one.
+    for (const answers of [undefined, results[0]!.turnId]) {
+      script([deleteWebsite], [ask]);
+      const again = await send(
+        json(),
+        JSON.stringify({ text: "Delete the Website project.", ...(answers ? { answers } : {}) }),
+      ).response;
+      expect(again.status).toBe(200);
+    }
+    expect(callsTo("t3_project_delete")).toHaveLength(0);
+  });
+
+  it("never starts a turn whose client left while it waited", async () => {
+    const results = capture();
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    let started = 0;
+    const turn = gateway.turn.bind(gateway);
+    gateway.turn = (...args) => {
+      started += 1;
+      return turn(...args);
+    };
+    openai.respond = async (body) => {
+      if (body.input.at(-1).content === "first") await held;
+      return { output: [message("OK.")] };
+    };
+    const first = send(json(), JSON.stringify({ text: "first" }));
+    await waitFor(() => openai.responses.length === 1);
+    const second = send(json(), JSON.stringify({ text: "second" }));
+    await waitFor(() => started === 2);
+    second.request.destroy();
+    await sleep(50);
+    release();
+    expect((await first.response).status).toBe(200);
+    await sleep(100);
+    expect(openai.responses.map((r) => r.body.input.at(-1).content)).toEqual(["first"]);
+    expect(results).toHaveLength(1);
+  });
+
+  it("reads no recording before the device is authenticated", async () => {
+    // The headers announce a recording that is never sent: the answer comes without it.
+    const recording = (as: string, bytes: number) =>
+      send({
+        authorization: `Bearer ${as}`,
+        "content-type": "audio/mp4",
+        "content-length": String(bytes),
+      });
+    for (const [as, bytes, status] of [
+      ["not-a-token", TURN_AUDIO_MAX_BYTES, 401],
+      ["not-a-token", TURN_AUDIO_MAX_BYTES * 2, 401],
+      [token, TURN_AUDIO_MAX_BYTES + 1, 413],
+    ] as const) {
+      const pending = recording(as, bytes);
+      expect((await pending.response).status).toBe(status);
+      pending.request.destroy();
+    }
+    expect(openai.transcriptions).toHaveLength(0);
   });
 });
 

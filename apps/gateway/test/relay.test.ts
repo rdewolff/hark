@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createPairingCode, revokeDevice } from "../src/devices.ts";
 import { Gateway } from "../src/gateway.ts";
 import type { HubEvent } from "../src/hub.ts";
-import { AudioSequencer, frame, relayView } from "../src/relay.ts";
+import { AudioSequencer, frame, MAX_CHUNKS_AHEAD, relayView } from "../src/relay.ts";
 import { createApp } from "../src/server.ts";
 import { type Config, ConfigSchema, CredentialStore } from "../src/state.ts";
 import {
@@ -100,6 +100,18 @@ describe("AudioSequencer", () => {
     expect(out).toEqual([0, 1]);
     sequencer.push(2, chunk(2));
     expect(out).toEqual([0, 1, 2, 3]);
+    sequencer.stop();
+  });
+
+  it("refuses a number far ahead of the next one due, and goes on", () => {
+    const out: number[] = [];
+    const sequencer = new AudioSequencer((c) => out.push(c[0]!), 50);
+    expect(sequencer.push(0, chunk(0))).toBe(true);
+    expect(sequencer.push(1 + MAX_CHUNKS_AHEAD + 1, chunk(9))).toBe(false);
+    // Late and repeated chunks are dropped, not refused.
+    expect(sequencer.push(0, chunk(0))).toBe(true);
+    expect(sequencer.push(1, chunk(1))).toBe(true);
+    expect(out).toEqual([0, 1]);
     sequencer.stop();
   });
 });
@@ -291,15 +303,18 @@ describe("a relay call", () => {
     expect(gateway.snapshot().call).toMatchObject({ callId, state: "active" });
 
     const frames = await stream(callId);
-    // What happened before the stream was attached comes first, in order.
-    await waitFor(() => frames.list.length >= 2);
-    expect(frames.list.slice(0, 2).map((f) => f.type)).toEqual([SESSION, HUB]);
+    // The call's state now, then what happened before the stream was attached, in order.
+    await waitFor(() => frames.list.length >= 3);
+    expect(frames.list.slice(0, 3).map((f) => f.type)).toEqual([HUB, SESSION, HUB]);
+    expect(frames.json(HUB).slice(0, 2)).toEqual([
+      { type: "call", callId, state: "active" },
+      { type: "call", callId, state: "active" },
+    ]);
     expect(frames.json(SESSION)[0]).toEqual({
       type: "session.started",
       event_id: "evt_started_live_1",
       session: { id: callId },
     });
-    expect(frames.json(HUB)[0]).toEqual({ type: "call", callId, state: "active" });
 
     expect((await sendAudio(callId, 0, pcm(20, 1))).status).toBe(204);
     await waitFor(() => appended().length === 1);
@@ -438,6 +453,63 @@ describe("a relay call", () => {
     await waitFor(() => appended().length === 1);
     expect(appended()[0]![0]).toBe(2);
     expect((await mute(callId, "yes")).status).toBe(400);
+  });
+
+  it("opens every stream with the call's state now", async () => {
+    const config = baseConfig();
+    await useGateway({ ...config, live: { ...config.live, idleTimeoutS: 0.15 } });
+    const callId = await startRelay();
+    const first = await stream(callId);
+    await waitFor(() => first.json(HUB).some((e) => e.state === "standby"));
+    // As after a dead connection the gateway took for attached: its frames are gone, and the new
+    // stream must not start from a stale state.
+    const second = await stream(callId);
+    await waitFor(() => second.list.length > 0);
+    expect(second.list[0]!.type).toBe(HUB);
+    expect(second.json(HUB)[0]).toEqual({ type: "call", callId, state: "standby" });
+  });
+
+  it("answers 405 to anything but GET on the stream, and leaves the stream alone", async () => {
+    const callId = await startRelay();
+    const frames = await stream(callId);
+    for (const method of ["HEAD", "POST", "DELETE"]) {
+      const response = await app.request(`/v1/calls/${callId}/stream`, { method, headers: auth() });
+      expect(response.status).toBe(405);
+      expect(response.headers.get("allow")).toBe("GET");
+    }
+    openai.emit({ type: "session.output_transcript.delta", event_id: "o1", delta: "Still here." });
+    await waitFor(() => frames.sessionTypes().includes("session.output_transcript.delta"));
+    expect(frames.ended).toBe(false);
+  });
+
+  it("refuses a chunk numbered far ahead, and the microphone goes on", async () => {
+    const callId = await startRelay();
+    await stream(callId);
+    expect((await sendAudio(callId, 0, pcm(20, 1))).status).toBe(204);
+    const far = await sendAudio(callId, 1 + MAX_CHUNKS_AHEAD + 1, pcm(20, 9));
+    expect(far.status).toBe(400);
+    expect(await far.json()).toMatchObject({ error: { code: "bad_request" } });
+    expect((await sendAudio(callId, 1, pcm(20, 2))).status).toBe(204);
+    await waitFor(() => appended().length === 2);
+    expect(appended().map((b) => b[0])).toEqual([1, 2]);
+  });
+
+  it("keeps the inbox when OpenAI ends the session as it starts", async () => {
+    gateway.store.state.inbox.push({
+      at: new Date().toISOString(),
+      text: 'Thread "Fix the login bug" in Website completed.',
+    });
+    openai.endAfterStart = true;
+    const response = await app.request("/v1/calls", {
+      method: "POST",
+      headers: { ...auth(), "content-type": "application/json" },
+      body: JSON.stringify({ transport: "relay", audio: { format: "pcm16", rate: 16000 } }),
+    });
+    expect(response.status).toBe(502);
+    expect(await response.json()).toMatchObject({ error: { code: "live_rejected" } });
+    expect(gateway.store.state.inbox).toHaveLength(1);
+    expect(events.some((e) => e.type === "inbox")).toBe(false);
+    expect(gateway.snapshot().call).toBeNull();
   });
 
   it("gives a new stream the frames, and ends the one it replaced", async () => {

@@ -15,10 +15,18 @@ export interface ClientOptions {
   fetchImpl?: typeof fetch;
 }
 
-/** A turn: typed text, or one recorded utterance. The spoken reply is off for text by default. */
-export type TurnRequest =
-  | { text: string; speak?: boolean }
-  | { audio: Blob | ArrayBuffer; type: TurnAudioType; speak?: boolean };
+/**
+ * A turn: typed text, or one recorded utterance. The spoken reply is off for text by default.
+ *
+ * `answers` is the `turnId` of the reply the user is answering: the last reply this client showed
+ * or spoke to the user, when this request follows it. A confirm-listed action asked about in that
+ * reply ("Delete the Website project?") runs only in the request that answers it; a request
+ * without `answers` confirms nothing. An id the gateway does not know is ignored.
+ */
+export type TurnRequest = (
+  | { text: string }
+  | { audio: Blob | ArrayBuffer; type: TurnAudioType }
+) & { speak?: boolean; answers?: string };
 
 /** The gateway's HTTP API. */
 export class HarkApi {
@@ -107,8 +115,14 @@ export class HarkApi {
       return this.request("POST", "/v1/turns", {
         text: request.text,
         ...(request.speak === undefined ? {} : { speak: request.speak }),
+        ...(request.answers === undefined ? {} : { answers: request.answers }),
       });
-    return this.send("POST", request.speak === false ? "/v1/turns?speak=0" : "/v1/turns", {
+    // A recording is the body, so the options go in the query.
+    const query = new URLSearchParams();
+    if (request.speak === false) query.set("speak", "0");
+    if (request.answers !== undefined) query.set("answers", request.answers);
+    const search = query.toString();
+    return this.send("POST", search ? `/v1/turns?${search}` : "/v1/turns", {
       body: request.audio,
       type: request.type,
     });

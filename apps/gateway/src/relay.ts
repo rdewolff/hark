@@ -33,6 +33,11 @@ export const RELAY_TIMING = {
 const BACKLOG_BYTES = 512 * 1024;
 /** Chunks waiting behind a gap. A client that races this far ahead skips the gap at once. */
 const MAX_PENDING_CHUNKS = 64;
+/**
+ * How far ahead of the next chunk due a number may be. Past it the chunk is refused: taken, it
+ * would make every chunk after the true next one "older" and silence the microphone for good.
+ */
+export const MAX_CHUNKS_AHEAD = 1_000;
 
 export function frame(type: number, payload?: Uint8Array): Uint8Array {
   const length = payload?.length ?? 0;
@@ -117,10 +122,13 @@ export class AudioSequencer {
     this.waitMs = waitMs;
   }
 
-  push(seq: number, chunk: Uint8Array): void {
-    if (seq < this.next || this.pending.has(seq)) return;
+  /** False for a number too far ahead, which is refused; a late or repeated one is just dropped. */
+  push(seq: number, chunk: Uint8Array): boolean {
+    if (seq - this.next > MAX_CHUNKS_AHEAD) return false;
+    if (seq < this.next || this.pending.has(seq)) return true;
     this.pending.set(seq, chunk);
     this.drain();
+    return true;
   }
 
   stop(): void {
@@ -192,8 +200,12 @@ export class RelayLink {
     this.armLiveness();
   }
 
-  /** A stream for the client. It replaces the one before, which ends; the backlog goes first. */
-  attach(): ReadableStream<Uint8Array> {
+  /**
+   * A stream for the client. It replaces the one before, which ends. It opens with `state`, the
+   * call's state now, then the backlog: a connection that died without closing still counted as
+   * attached, so what was sent to it is lost, and the new one must not start from a stale state.
+   */
+  attach(state: HubEvent): ReadableStream<Uint8Array> {
     this.closeStream();
     let controller!: ReadableStreamDefaultController<Uint8Array>;
     const stream = new ReadableStream<Uint8Array>(
@@ -218,6 +230,7 @@ export class RelayLink {
     }
     this.stream = controller;
     clearTimeout(this.livenessTimer);
+    controller.enqueue(jsonFrame(RELAY_FRAME.hub, state));
     for (const kept of this.backlog) controller.enqueue(kept);
     this.backlog = [];
     this.backlogBytes = 0;
@@ -244,9 +257,9 @@ export class RelayLink {
     this.push(jsonFrame(RELAY_FRAME.hub, event));
   }
 
-  /** A chunk of the client's microphone, numbered by the client. */
-  audio(seq: number, chunk: Uint8Array): void {
-    if (!this.ended) this.sequencer.push(seq, chunk);
+  /** A chunk of the client's microphone, numbered by the client; false if its number is refused. */
+  audio(seq: number, chunk: Uint8Array): boolean {
+    return this.ended || this.sequencer.push(seq, chunk);
   }
 
   /** The call is over: what was queued still reaches the client, then its stream ends. */

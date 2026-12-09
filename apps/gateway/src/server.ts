@@ -180,6 +180,13 @@ export function createApp(gateway: Gateway, options: AppOptions = {}): Hono<Env>
     return c.json(call, 201);
   });
 
+  // HEAD reaches a GET route too: it would take the stream from the client that reads it.
+  app.all("/v1/calls/:id/stream", (c, next) => {
+    if (c.req.method === "GET") return next();
+    c.header("allow", "GET");
+    return c.json(errorBody("bad_request", "A relay stream is read with GET."), 405);
+  });
+
   // A relay call's frames: one long response, until the call is over.
   app.get("/v1/calls/:id/stream", (c) => {
     const frames = gateway.relayStream(c.req.param("id"));
@@ -263,8 +270,15 @@ export function createApp(gateway: Gateway, options: AppOptions = {}): Hono<Env>
     async (c) => {
       const type = (c.req.header("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
       let request: TurnRequest;
+      // The reply this request answers, if the client names one; anything else answers nothing.
+      let answers = c.req.query("answers");
       if (type === "application/json") {
-        const body = (await c.req.json().catch(() => ({}))) as { text?: unknown; speak?: unknown };
+        const body = (await c.req.json().catch(() => ({}))) as {
+          text?: unknown;
+          speak?: unknown;
+          answers?: unknown;
+        };
+        answers = typeof body.answers === "string" ? body.answers : undefined;
         if (typeof body.text !== "string")
           return c.json(errorBody("bad_request", "Text or a recording is required."), 400);
         const text = body.text.trim();
@@ -274,11 +288,15 @@ export function createApp(gateway: Gateway, options: AppOptions = {}): Hono<Env>
             errorBody("bad_request", `Text is longer than ${TURN_TEXT_MAX_CHARS} characters.`),
             400,
           );
-        request = { text, speak: body.speak === true };
+        request = { text, speak: body.speak === true, ...(answers ? { answers } : {}) };
       } else if ((TURN_AUDIO_TYPES as readonly string[]).includes(type)) {
         const bytes = new Uint8Array(await c.req.arrayBuffer());
         if (!bytes.length) return c.json(errorBody("bad_request", "The recording is empty."), 400);
-        request = { audio: { bytes, contentType: type }, speak: c.req.query("speak") !== "0" };
+        request = {
+          audio: { bytes, contentType: type },
+          speak: c.req.query("speak") !== "0",
+          ...(answers ? { answers } : {}),
+        };
       } else {
         return c.json(
           errorBody(
