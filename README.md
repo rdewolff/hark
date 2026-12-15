@@ -5,7 +5,7 @@
 <h1 align="center">Hark</h1>
 
 <p align="center">
-  <strong>Talk to your T3 Code workspace out loud, from a browser or your phone.</strong>
+  <strong>Control T3 Code by voice from your desktop, browser, phone or Apple Watch.</strong>
 </p>
 
 <p align="center">
@@ -22,27 +22,58 @@
   </picture>
 </p>
 
-Ask what's running, start work in a project, steer or stop a thread, answer a thread's question. Hark hands every request to T3 Code's own tools and tells you, out loud, when threads finish, even ones that finished while you weren't on a call.
+Ask “Which threads need my input?” Hark checks your T3 Code workspace and reads out the questions. Answer one, ask an agent to run a test, or start a new thread without going back to your keyboard.
+
+[Desktop setup](#desktop-app) · [Command line](#command-line) · [Pair a phone](#mobile-app) · [Apple Watch](#apple-watch) · [Voice commands](#using-it) · [Privacy](#privacy-and-security)
+
+## What's new in the beta
+
+**December 15, 2026 · Desktop and gateway 0.2.1 · iOS 1.0 (8) · T3 Code 0.1.16**
+
+- **Personalize Hark by voice.** Say “Remember to answer in French and give me the result first.” Hark asks before saving. You can also [edit the shared prompt](#personalize-hark) on your phone or the host computer.
+- **Choose what stays on screen.** Turn live captions and the keep-awake option on or off independently on each phone. Rotate an iPhone to see the call and threads side by side.
+- **Follow pull requests.** Hark announces failures and final updates for watched pull requests. Routine progress stays quiet.
+- **Use a second Mac.** [Connect to an existing gateway](#use-another-mac-as-the-gateway) with a separate pairing code. Your OpenAI key and T3 Code sign-in stay on the host.
 
 > [!NOTE]
-> **Hark is early.** It has run against a real T3 Code server and a real GPT-Live call, and every part is tested against fakes of both. The mobile apps build for iOS and Android but aren't in the stores; you build them yourself. [SPEC.md §0](SPEC.md#0-status-v010) and [SPEC-DESKTOP.md §0](SPEC-DESKTOP.md#0-status-v020) list exactly what has been verified.
+> The iOS beta is available to invited internal testers through TestFlight. These notes describe the installed beta builds. A source checkout may be older. If the mobile prompt editor asks for an update, update the gateway on the host computer too.
 
 Hark is an independent project. It is not affiliated with or endorsed by T3 Tools, and "T3 Code" is their trademark.
 
 ## Desktop app
 
-Download, open, talk. The Hark app for macOS and Windows runs everything itself; there is no terminal step.
+Run Hark on the computer that runs T3 Code. You need an OpenAI API key with access to GPT-Live.
 
-1. **Download** Hark for [macOS](https://github.com/rdewolff/hark/releases/latest) (one app for Apple silicon and Intel, macOS 12 or later) or [Windows](https://github.com/rdewolff/hark/releases/latest) (x64, Windows 10 or later) and open it on the computer that runs T3 Code.
-2. **Three steps** in the app: connect to T3 Code (no code to type: Hark asks T3 Code's own `t3` command for one), paste your OpenAI API key, allow the microphone.
-3. **Press Call**, or press <kbd>⌃⌥H</kbd> (macOS) / <kbd>Alt+Shift+H</kbd> (Windows) from anywhere.
+1. Open Hark for macOS or Windows. Check [GitHub Releases](https://github.com/rdewolff/hark/releases) for a packaged build, or use the source build below.
+2. Connect to T3 Code, enter your OpenAI API key and allow microphone access.
+3. Press **Call** or use <kbd>⌃⌥H</kbd> on macOS or <kbd>Alt+Shift+H</kbd> on Windows. Try “What’s running right now?”
 
-Closing the window keeps Hark in the menu bar (system tray on Windows), and a call keeps going. Pair a phone from the app: it shows a QR code, and can turn on [Tailscale](https://tailscale.com) Serve for the phone's HTTPS address with one click.
+Closing the window keeps Hark in the menu bar or system tray. To connect your phone, choose **Pair a phone**. The app can turn on [Tailscale](https://tailscale.com) Serve to give your phone a private HTTPS address.
 
-> [!NOTE]
-> The app is new in 0.2. Signed downloads appear on the releases page once its signing identities are set up ([SPEC-DESKTOP.md §16](SPEC-DESKTOP.md#16-open-questions-for-the-owner)). Until then, build it from a checkout: `pnpm install && pnpm build:desktop && pnpm --filter @hark/desktop run dist` writes an unsigned app to `apps/desktop/release`. T3 Code running inside WSL is supported but untested; there, setup may ask for a pasted sign-in code. [SPEC-DESKTOP.md §0](SPEC-DESKTOP.md#0-status-v020) lists what has been verified.
+<details>
+<summary>Build the desktop app from source</summary>
+
+From the repository root, run the following commands with [Node.js and pnpm installed](#requirements).
+
+```sh
+pnpm install
+pnpm build:desktop
+pnpm --filter @hark/desktop run dist
+```
+
+The output is in `apps/desktop/release`. Local builds use ad hoc signing on macOS and are unsigned on Windows. T3 Code inside WSL is untested and may require a pasted sign-in code. See [desktop verification notes](SPEC-DESKTOP.md#0-status-v020).
+
+</details>
 
 If you already use `hark serve`, the app offers to take over your setup on first run: your paired phones, phone address and history carry over, and the OpenAI key and T3 Code sign-in move into the system keychain. The app replaces a running `hark serve` (it shows the exact command first); only one can run.
+
+### Use another Mac as the gateway
+
+To share an existing gateway with a second Mac, quit Hark on the second Mac. Put the host's private HTTPS origin in `~/.hark/remote.json` on the second Mac, for example `{"origin":"https://your-mac.your-tailnet.ts.net:8444"}`. Use the address shown by **Pair a phone** on the host. Keep both Macs connected to the same private network.
+
+Open the packaged Hark app on the second Mac and enter a new pairing code from the host. Each device has its own pairing. The second Mac encrypts its device token with macOS Keychain and runs the packaged interface without starting another gateway. Voice settings, the base prompt and T3 Code access stay on the host. Keep the host awake and Hark running. Audio devices, shortcuts and Dock settings are local to the second Mac.
+
+To return to standalone mode, quit Hark on the second Mac and move `remote.json` out of `~/.hark` before reopening the app. Revoke the second Mac's pairing on the host when you no longer need it.
 
 ## Command line
 
@@ -71,17 +102,17 @@ flowchart LR
 ```
 
 - **GPT-Live** holds the conversation. When you ask for something, it hands the request to a backend model.
-- **The backend model** calls T3 Code's tools: the same tools T3 offers any outside agent, with their names and descriptions unchanged.
+- **The backend model** selects a tool for your request. The gateway discovers tools from T3 Code, filters them for the session and handles Hark’s own prompt settings locally.
 - **`hark serve`** runs next to T3 Code. It holds the OpenAI key and the T3 sign-in, runs those tool calls against T3 on localhost, and follows T3's events so it can tell you when a thread finishes, fails, or asks you something.
-- **The apps** only carry your audio and show captions and thread cards. They hold no keys.
+- **Paired clients** show captions and thread cards. Each keeps its own device token. The host holds the service credentials.
 - **A watch** has no WebRTC, so it holds no call of that kind. It sends one recorded or typed request to `hark serve`, through the iPhone app, and the same backend model and tools answer it ([Apple Watch](#apple-watch)).
 
 [SPEC.md](SPEC.md) has the full design, what has been verified, and the open questions.
 
 ## Requirements
 
-- T3 Code 0.1.13 or newer, running on the same machine as Hark.
-- Node.js 22.6 or newer, and pnpm.
+- T3 Code 0.1.13 or newer on the gateway computer. The tools available to Hark depend on your T3 Code version and access level.
+- Node.js 22.6 or newer and pnpm for source builds and the command line.
 - An OpenAI API key with access to GPT-Live. Voice costs $0.05 per minute while active and $0.02 while idle (standby), plus the backend model's tokens (`gpt-6-luna` by default).
 - For a phone: an HTTPS address for the gateway. Browsers and phones only allow the microphone over HTTPS. [Tailscale](https://tailscale.com) is the simplest way.
 
@@ -193,18 +224,31 @@ Scan the QR code with the phone's camera to use the web app, or with the Hark mo
 
 ## Using it
 
-Press **Call** and talk. For example:
+| Try saying                                              | What happens                                                                                        |
+| ------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| “What needs my attention?”                              | Hark checks current thread status and pending questions.                                            |
+| “In Website, start a thread to fix the login redirect.” | Hark sends a brief to a new T3 Code thread.                                                         |
+| “Ask the login thread to add a regression test.”        | Hark sends a follow-up to the existing thread.                                                      |
+| “Stop the migration thread.”                            | Hark requests a normal stop. Say “Hang up” to end the call instead.                                 |
+| “Which machines are connected?”                         | Hark checks linked T3 Code environments. Ask for a status update when work runs on another machine. |
 
-- "What's running right now?"
-- "In website, start a thread to add a dark mode toggle to settings. Use the existing theme hook."
-- "Tell the login one to also add a test for password reset."
-- "Stop the migration thread." · "That's all, bye."
+Hark announces when a local thread you started or messaged finishes, fails or asks a question. If you’re away, you hear the updates at the start of the next call. In the browser, <kbd>Space</kbd> mutes and <kbd>Esc</kbd> hangs up.
 
-You hear when a thread you started or messaged by voice completes, fails, or asks something. If no call is open, you hear it at the start of the next one. You can also type during a call. In the browser, <kbd>Space</kbd> mutes and <kbd>Esc</kbd> hangs up.
+### Personalize Hark
 
-Deleting a project, merging a pull request, deleting a scheduled task or unlinking a machine needs a spoken "yes" first.
+On a paired phone, open **Settings → Assistant → Base prompt**. On the host desktop, open **Settings → Assistant**. Enter up to 4,000 characters and save. For example:
 
-Hark can't approve permission prompts: T3 Code doesn't let outside agents do that. When a thread waits for an approval, Hark tells you and the thread card links to it in T3 Code.
+> Answer in French. Start with the result. If a test fails, tell me which test and what I can do next.
+
+Ask “What are my saved instructions?” to check the prompt. Say “Just for this answer, be brief” for a one-off request. To remove custom instructions on your phone, tap **Reset to default**, then **Save**.
+
+The prompt applies to new calls and voice messages on every paired device. Any paired device can read or change it. Keep secrets out of it. If another device saves first, copy your draft before reloading the latest version.
+
+### Actions that need confirmation
+
+Hark asks before saving a voice edit or posting a public issue reply. By default, it also asks before force-stopping a run, editing MCP servers, deleting a project or scheduled task, or unlinking a machine.
+
+Some operations, such as inspecting CI logs, require an agent inside a T3 Code thread. Hark can offer to forward the request. You still approve permission requests in T3 Code using the link on the thread card.
 
 ## Configuration
 
@@ -225,6 +269,7 @@ Hark can't approve permission prompts: T3 Code doesn't let outside agents do tha
 | `limits.maxCallMinutes`                         | `60`                        | Hang up after this long.                                                                       |
 | `limits.standbyCloseMinutes`                    | `10`                        | Hang up after this long in standby with no thread running.                                     |
 | `instructions.live`, `instructions.backend`     | `null`                      | Text added to the built-in prompts, for example a language.                                    |
+| `instructions.base`                             | `null`                      | Shared instructions for new calls and voice messages. Edit in **Settings → Assistant**.        |
 | `tools.direct`, `tools.hidden`, `tools.confirm` | built-in lists              | Replace which T3 tools load up front, which are never offered, and which need a spoken yes.    |
 | `history`                                       | `true`                      | Keep the last 40 conversation turns for the next call or request. `--no-history` turns it off. |
 | `t3Home`                                        | `T3CODE_HOME` or `~/.t3`    | T3 Code's data folder, for an app that doesn't see your shell's variables.                     |
@@ -237,7 +282,15 @@ Uninstalling leaves your setup, so a reinstall keeps it. To remove everything, a
 
 ## Mobile app
 
-`apps/mobile` is an Expo (SDK 58) app. It needs a development build, because WebRTC is a native module.
+1. On the host, choose **Pair a phone** or run [`hark pair`](#4-pair-a-device). Keep the host awake and the gateway running.
+2. Open Hark on your phone and scan the QR code. For manual pairing, enter the private HTTPS address and the single-use code within five minutes.
+3. Tap **Call**. Allow voice processing and microphone access when prompted.
+
+**Settings → Calls** controls captions and screen wake on this device. **Settings → Privacy** controls voice processing. If your Apple Watch still asks you to pair, check that voice processing is enabled on the paired iPhone.
+
+### Build the mobile app
+
+For development, `apps/mobile` uses Expo SDK 58. WebRTC requires a native development build.
 
 ```sh
 cd apps/mobile
@@ -287,7 +340,8 @@ The watch app is a third bundle identifier, `dev.hark.voice.watch`, with the sam
 ## Development
 
 ```sh
-pnpm check                    # format, lint, type-check every package, all tests, eval dry run
+pnpm check                    # format, lint, type-check and run unit tests
+pnpm evals --dry-run          # verify scenarios and tool names offline
 pnpm dev:gateway              # gateway from source (Node type stripping), restarts on change
 HARK_GATEWAY=http://127.0.0.1:3774 pnpm dev:web   # web app with hot reload, proxied to the gateway
 HARK_HOME=/tmp/hark-dev pnpm dev:desktop           # the desktop app on its own folder (no keychain)
