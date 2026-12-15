@@ -46,15 +46,17 @@ export function CallBar({
       <Button
         variant="outline"
         round
-        size={46}
+        size={52}
+        accessibilityRole="button"
         onPress={onMute}
+        disabled={ending}
         accessibilityLabel={muted ? "Unmute microphone" : "Mute microphone"}
-        accessibilityState={{ selected: muted }}
+        accessibilityState={{ selected: muted, disabled: ending }}
       >
         {muted ? (
-          <IconMicrophoneOff size={22} color={theme.dangerForeground} />
+          <IconMicrophoneOff size={24} color={theme.dangerForeground} />
         ) : (
-          <IconMicrophone size={22} color={theme.foreground} />
+          <IconMicrophone size={24} color={theme.foreground} />
         )}
       </Button>
       <View
@@ -88,12 +90,14 @@ export function CallBar({
       <Button
         variant="destructive"
         round
-        size={46}
+        size={52}
+        accessibilityRole="button"
         onPress={onHangUp}
         busy={ending}
+        accessibilityState={{ busy: ending, disabled: ending }}
         accessibilityLabel="Hang up"
       >
-        <IconPhoneOff size={22} color="#fff" />
+        <IconPhoneOff size={24} color="#fff" />
       </Button>
     </View>
   );

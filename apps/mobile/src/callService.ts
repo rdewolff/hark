@@ -31,7 +31,7 @@ let releaseTask: (() => void) | undefined;
  * and VoIP calls, which CarPlay routes to the car and which never picks the loudspeaker by itself.
  * Either way the session is active from here to `afterCall` only, as CarPlay asks.
  */
-export async function beforeCall(): Promise<void> {
+export async function beforeCall(keepAwake: boolean): Promise<void> {
   if (Platform.OS === "android") {
     const granted = await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.RECORD_AUDIO);
     if (granted !== PermissionsAndroid.RESULTS.GRANTED) {
@@ -45,7 +45,7 @@ export async function beforeCall(): Promise<void> {
   }
   // InCallManager's "video" media type defaults to the speaker and still follows wired and Bluetooth headsets.
   InCallManager.start({ media: (await carPlayConnected()) ? "audio" : "video", auto: true });
-  await activateKeepAwakeAsync(KEEP_AWAKE_TAG).catch(() => undefined);
+  if (keepAwake) await activateKeepAwakeAsync(KEEP_AWAKE_TAG).catch(() => undefined);
   const BackgroundService = backgroundService();
   if (BackgroundService && !BackgroundService.isRunning()) {
     await BackgroundService.start(() => new Promise<void>((resolve) => (releaseTask = resolve)), {
@@ -67,5 +67,5 @@ export function afterCall(): void {
     ?.stop()
     .catch(() => undefined);
   InCallManager.stop();
-  deactivateKeepAwake(KEEP_AWAKE_TAG);
+  void deactivateKeepAwake(KEEP_AWAKE_TAG).catch(() => undefined);
 }

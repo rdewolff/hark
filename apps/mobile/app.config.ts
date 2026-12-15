@@ -4,18 +4,24 @@ const config: ExpoConfig = {
   name: "Hark",
   slug: "hark",
   scheme: "hark",
-  version: "0.1.0",
+  version: "1.0",
   orientation: "portrait",
   icon: "./assets/icon.png",
   userInterfaceStyle: "automatic",
   ios: {
     bundleIdentifier: "dev.hark.voice",
     // Raise for every TestFlight upload. The widget extension and the watch app take the same number.
-    buildNumber: "4",
+    buildNumber: "9",
     // Signing needs a team; the widget target takes it from here. Not kept in the repository.
     appleTeamId: process.env.APPLE_TEAM_ID,
     supportsTablet: true,
     infoPlist: {
+      UISupportedInterfaceOrientations: [
+        "UIInterfaceOrientationPortrait",
+        "UIInterfaceOrientationPortraitUpsideDown",
+        "UIInterfaceOrientationLandscapeLeft",
+        "UIInterfaceOrientationLandscapeRight",
+      ],
       // Keeps the call going with the screen locked or another app in front.
       UIBackgroundModes: ["audio"],
       NSMicrophoneUsageDescription:
@@ -28,7 +34,7 @@ const config: ExpoConfig = {
         {
           UIApplicationShortcutItemType: "start-call",
           UIApplicationShortcutItemTitle: "Start a call",
-          UIApplicationShortcutItemIconSymbolName: "phone.fill",
+          UIApplicationShortcutItemIconSymbolName: "dot.circle",
         },
       ],
     },

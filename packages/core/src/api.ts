@@ -1,5 +1,12 @@
 import { HarkError } from "./messages.ts";
-import type { ErrorCode, GatewaySnapshot, HubEvent, TurnAudioType, TurnResult } from "./wire.ts";
+import type {
+  BasePrompt,
+  ErrorCode,
+  GatewaySnapshot,
+  HubEvent,
+  TurnAudioType,
+  TurnResult,
+} from "./wire.ts";
 
 export {
   HarkError,
@@ -91,6 +98,14 @@ export class HarkApi {
     const { token } = await this.request<{ token: string }>("POST", "/v1/pair", { code, device });
     this.token = token;
     return token;
+  }
+
+  basePrompt(): Promise<BasePrompt> {
+    return this.request("GET", "/v1/base-prompt");
+  }
+
+  saveBasePrompt(base: string, revision: string): Promise<BasePrompt> {
+    return this.request("PUT", "/v1/base-prompt", { base, revision });
   }
 
   state(): Promise<GatewaySnapshot> {

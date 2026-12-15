@@ -299,6 +299,8 @@ npx expo run:ios       # or: npx expo run:android
 
 It keeps the call going with the screen locked: through the audio background mode on iOS, and a microphone foreground service with a notification on Android. Audio goes to a connected headset, otherwise the loudspeaker.
 
+On iOS 17 or later, turn on **Settings → Calls → Mute with AirPods** in Hark before starting a call. Press the stem of compatible AirPods (3rd generation or later) or AirPods Pro to mute or unmute. Choose one or two presses in [your AirPods settings](https://support.apple.com/guide/airpods/dev57e5b7e58/web). Hark uses [Apple’s input mute API](https://developer.apple.com/videos/play/wwdc2023/10233/), which does not deliver an end-call command. To end the call hands-free, unmute and say “Hang up”.
+
 On iOS you can start a call in one tap, without opening the app first: add the **Hark** widget to the Home Screen (or its round variant to the Lock Screen), or touch and hold the app icon and choose **Start a call**. Only those taps and the Call button start a call. A link can't: `hark://call` opens the app and nothing more. The widget's button needs iOS 17; on iOS 16 the widget opens the app and you press Call.
 
 The widget is a second target with its own bundle identifier (`dev.hark.voice.widget`), so a signed build needs your Apple team: set `APPLE_TEAM_ID` when you run `npx expo prebuild` or `npx expo run:ios --device`. It has no entitlements and no App Group.

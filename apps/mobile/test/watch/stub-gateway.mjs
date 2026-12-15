@@ -46,6 +46,7 @@ const log = [];
 const eventStreams = new Set();
 let scenario = defaultScenario();
 let state = defaultState();
+let prompt = { base: "", revision: "1" };
 let turnQueue = Promise.resolve();
 const calls = new Map();
 let callCount = 0;
@@ -487,6 +488,16 @@ async function handle(request, response) {
   entry.authorized = true;
 
   const parts = url.pathname.split("/");
+  if (url.pathname === "/v1/base-prompt") {
+    if (request.method === "PUT") {
+      const { body } = await readBody(request, 65536);
+      const data = JSON.parse(body.toString());
+      if (data.revision !== prompt.revision)
+        return fail(response, 409, "bad_request", "Stale revision");
+      prompt = { base: data.base, revision: String(Number(prompt.revision) + 1) };
+    }
+    return send(response, 200, prompt);
+  }
   if (request.method === "GET" && url.pathname === "/v1/state")
     return send(response, 200, snapshot());
   if (request.method === "POST" && url.pathname === "/v1/turns")

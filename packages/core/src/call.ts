@@ -46,6 +46,12 @@ export interface PeerLike {
 }
 
 export interface Rtc {
+  /** Optional platform input mute control, scoped to the lifetime of the microphone. */
+  inputMute?: {
+    observe(changed: (muted: boolean) => void): () => void;
+    /** Returns the effective mute state. */
+    set(muted: boolean): boolean;
+  };
   createPeer(): PeerLike;
   getUserMedia(): Promise<MediaStreamLike>;
   /** Plays the voice. Browsers route it to an audio element; React Native plays remote tracks itself. */
@@ -59,6 +65,7 @@ export type CallPhase = "connecting" | "standby" | "listening" | "speaking" | "w
 export type CallEvent =
   | { type: "phase"; phase: CallPhase; reason?: string }
   | { type: "caption"; role: "user" | "assistant"; text: string; final: boolean }
+  | { type: "mute"; muted: boolean }
   | { type: "notice"; code: "microphone_lost" };
 
 export interface Call {
@@ -197,6 +204,14 @@ export async function startCall(
   const levelState = { mic: 0, voice: 0, at: Date.now() };
   let levelTimer: ReturnType<typeof setInterval> | undefined;
 
+  let stopObservingMute: (() => void) | undefined;
+  const applyMute = (next: boolean) => {
+    if (disposed || muted === next) return;
+    muted = next;
+    for (const track of microphone.getAudioTracks()) track.enabled = !next;
+    onEvent({ type: "mute", muted });
+  };
+
   const dispose = (reason?: string) => {
     if (disposed) return;
     disposed = true;
@@ -211,6 +226,7 @@ export async function startCall(
       // already closed
     }
     peer.close();
+    stopObservingMute?.();
     state.close(reason);
     closedResolve?.();
   };
@@ -235,6 +251,7 @@ export async function startCall(
   });
 
   try {
+    stopObservingMute = rtc.inputMute?.observe(applyMute);
     const offer = await peer.createOffer();
     await peer.setLocalDescription(offer);
     await waitForIce(peer);
@@ -298,8 +315,10 @@ export async function startCall(
       return muted;
     },
     mute(next: boolean) {
-      muted = next;
-      for (const track of microphone.getAudioTracks()) track.enabled = !next;
+      if (disposed) return;
+      const effective = rtc.inputMute?.set(next);
+      // A failed platform write must never open a microphone the user wanted muted.
+      applyMute(next || effective === true);
     },
     sendText: (text: string) => api.sendText(callId, text),
     async hangUp() {

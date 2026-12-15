@@ -13,6 +13,7 @@ import { useCarPlayUnpaired } from "./carplay";
 import { useStartRequest } from "./startRequests";
 import type { Pairing } from "./storage";
 import { FONT, useTheme } from "./theme";
+import { PrivacyPolicyLink } from "./voicePrivacy";
 
 function deviceName(): string {
   return Device.deviceName ?? `${Platform.OS === "ios" ? "iPhone" : "Android"} app`;
@@ -77,7 +78,15 @@ export function PairScreen({ onPaired }: { onPaired: (pairing: Pairing) => void 
         behavior={Platform.OS === "ios" ? "padding" : undefined}
       >
         <ScrollView
-          contentContainerStyle={{ padding: 20, gap: 16, flexGrow: 1, justifyContent: "center" }}
+          contentContainerStyle={{
+            width: "100%",
+            maxWidth: 480,
+            alignSelf: "center",
+            padding: 20,
+            gap: 16,
+            flexGrow: 1,
+            justifyContent: "center",
+          }}
           keyboardShouldPersistTaps="handled"
         >
           <Logo size={44} />
@@ -173,6 +182,7 @@ export function PairScreen({ onPaired }: { onPaired: (pairing: Pairing) => void 
               </T>
             </View>
           )}
+          <PrivacyPolicyLink />
         </ScrollView>
       </KeyboardAvoidingView>
     </SafeAreaView>

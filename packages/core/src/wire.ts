@@ -55,6 +55,12 @@ export type NoticeCode =
 /** Who runs the gateway: `hark serve` ("cli") or the desktop app ("app"). */
 export type GatewayHost = "app" | "cli";
 
+export interface BasePrompt {
+  base: string;
+  revision: string;
+}
+export const BASE_PROMPT_LIMIT = 4000;
+
 export interface GatewaySnapshot {
   version: string;
   host: GatewayHost;

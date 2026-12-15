@@ -1,3 +1,4 @@
+import AVFAudio
 import ExpoModulesCore
 
 // Requests to start a call that come from outside the app reach JavaScript through here. There
@@ -50,10 +51,45 @@ public class HarkTriggerAppDelegate: ExpoAppDelegateSubscriber {
 }
 
 public class HarkTriggerModule: Module {
+  private var muteObserver: NSObjectProtocol?
+
+  private func stopMuteObservation() {
+    if let muteObserver { NotificationCenter.default.removeObserver(muteObserver) }
+    muteObserver = nil
+  }
+
   public func definition() -> ModuleDefinition {
     Name("HarkTrigger")
 
-    Events(onStartCall)
+    Events(onStartCall, "onInputMute")
+
+    // Registering for this notification opts a non-CallKit voice app into Press to Mute.
+    // Keep it separate from the widget listener, which lives for the whole app lifetime.
+    Function("inputMuted") { () -> Bool in
+      guard #available(iOS 17.0, *) else { return false }
+      return AVAudioApplication.shared.isInputMuted
+    }
+    Function("setInputMuted") { (muted: Bool) -> Bool in
+      guard #available(iOS 17.0, *) else { return false }
+      let audio = AVAudioApplication.shared
+      do {
+        try audio.setInputMuted(muted)
+      } catch {
+        NSLog("Hark: could not change input mute state: %@", error.localizedDescription)
+      }
+      return audio.isInputMuted
+    }
+
+    OnStartObserving("onInputMute") { [weak self] in
+      guard #available(iOS 17.0, *), let self, self.muteObserver == nil else { return }
+      self.muteObserver = NotificationCenter.default.addObserver(
+        forName: AVAudioApplication.inputMuteStateChangeNotification, object: nil, queue: .main
+      ) { [weak self] _ in
+        self?.sendEvent("onInputMute")
+      }
+    }
+    OnStopObserving("onInputMute") { [weak self] in self?.stopMuteObservation() }
+    OnDestroy { [weak self] in self?.stopMuteObservation() }
 
     /// Milliseconds since the pending tap, which this call consumes; nil when there is none.
     AsyncFunction("takeRequestAge") { () -> Double? in
@@ -62,13 +98,13 @@ public class HarkTriggerModule: Module {
       return (ProcessInfo.processInfo.systemUptime - at) * 1000
     }.runOnQueue(.main)
 
-    OnStartObserving {
+    OnStartObserving(onStartCall) {
       DispatchQueue.main.async {
         onRequest = { [weak self] in self?.sendEvent(onStartCall) }
       }
     }
 
-    OnStopObserving {
+    OnStopObserving(onStartCall) {
       DispatchQueue.main.async { onRequest = nil }
     }
   }

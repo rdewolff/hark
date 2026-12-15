@@ -4,9 +4,6 @@ import { AccessibilityInfo, Animated, Easing, View } from "react-native";
 
 import { useTheme } from "../theme";
 
-const SIZE = 200;
-const RING = 128;
-
 /**
  * The ring from the web app, built from native views: scale and opacity run on the native driver,
  * fed with smoothed levels 20 times a second. A turning arc means T3 Code is working.
@@ -14,9 +11,11 @@ const RING = 128;
 export function Orb({
   phase,
   levels,
+  size = 200,
 }: {
   phase: CallPhase | "idle";
   levels: () => { mic: number; voice: number };
+  size?: number;
 }) {
   const theme = useTheme();
   const active = phase !== "idle" && phase !== "closed";
@@ -83,6 +82,11 @@ export function Orb({
     : speaker === "voice" || phase === "speaking"
       ? theme.primary
       : theme.orbUser;
+  const unit = size / 200;
+  const ring = 128 * unit;
+  const halo = 168 * unit;
+  const arc = 154 * unit;
+  const center = 18 * unit;
   const rotate = spin.interpolate({ inputRange: [0, 1], outputRange: ["0deg", "360deg"] });
 
   return (
@@ -93,8 +97,8 @@ export function Orb({
     >
       <View
         style={{
-          width: SIZE,
-          height: SIZE,
+          width: size,
+          height: size,
           alignItems: "center",
           justifyContent: "center",
           opacity: active ? 1 : 0.8,
@@ -103,9 +107,9 @@ export function Orb({
         <Animated.View
           style={{
             position: "absolute",
-            width: RING + 40,
-            height: RING + 40,
-            borderRadius: (RING + 40) / 2,
+            width: halo,
+            height: halo,
+            borderRadius: halo / 2,
             backgroundColor: color,
             opacity: glow,
             transform: [{ scale }],
@@ -114,9 +118,9 @@ export function Orb({
         <Animated.View
           style={{
             position: "absolute",
-            width: RING,
-            height: RING,
-            borderRadius: RING / 2,
+            width: ring,
+            height: ring,
+            borderRadius: ring / 2,
             borderWidth: active ? 4 : 2,
             borderColor: color,
             opacity: phase === "standby" ? 0.6 : 1,
@@ -127,9 +131,9 @@ export function Orb({
           <Animated.View
             style={{
               position: "absolute",
-              width: RING + 26,
-              height: RING + 26,
-              borderRadius: (RING + 26) / 2,
+              width: arc,
+              height: arc,
+              borderRadius: arc / 2,
               borderWidth: 2,
               borderColor: "transparent",
               borderTopColor: theme.primary,
@@ -139,9 +143,9 @@ export function Orb({
         )}
         <Animated.View
           style={{
-            width: 18,
-            height: 18,
-            borderRadius: 9,
+            width: center,
+            height: center,
+            borderRadius: center / 2,
             backgroundColor: color,
             transform: [{ scale: dot }],
           }}
@@ -150,7 +154,7 @@ export function Orb({
       {reduced && active && (
         <View
           style={{
-            width: 128,
+            width: ring,
             height: 4,
             borderRadius: 2,
             backgroundColor: theme.groupedCard,

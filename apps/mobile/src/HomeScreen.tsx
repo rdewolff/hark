@@ -1,18 +1,20 @@
 import { type HarkApi, PHASE_LABEL, toolLabel } from "@hark/core";
 import { useCall, useGateway } from "@hark/core/react";
-import { IconPhone } from "@tabler/icons-react-native";
+import { IconPhone, IconSettings } from "@tabler/icons-react-native";
 import * as Haptics from "expo-haptics";
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import {
+  Alert,
   AppState,
   KeyboardAvoidingView,
   Platform,
-  Pressable,
   ScrollView,
+  useWindowDimensions,
   View,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 
+import { airPodsMute } from "./airPods";
 import { afterCall, beforeCall } from "./callService";
 import { useCarPlay } from "./carplay";
 import { CallBar } from "./components/CallBar";
@@ -22,17 +24,62 @@ import { Orb } from "./components/Orb";
 import { Threads } from "./components/Threads";
 import { Button, T } from "./components/ui";
 import { nativeRtc } from "./rtc";
+import { SettingsScreen } from "./SettingsScreen";
 import { useStartRequest } from "./startRequests";
+import type { MobilePrefs } from "./storage";
 import { useTheme } from "./theme";
+import { askForVoiceConsent } from "./voicePrivacy";
 
-const HOOKS = { beforeStart: beforeCall, afterEnd: afterCall };
+const rtcWithAirPods = { ...nativeRtc, inputMute: airPodsMute };
 
-export function HomeScreen({ api, onUnpair }: { api: HarkApi; onUnpair: () => void }) {
+export function HomeScreen({
+  api,
+  pairedAddress,
+  prefs,
+  voiceConsent,
+  onSaveVoiceConsent,
+  onSavePrefs,
+  onUnpair,
+}: {
+  api: HarkApi;
+  pairedAddress: string;
+  prefs: MobilePrefs;
+  voiceConsent: boolean;
+  onSaveVoiceConsent: (allowed: boolean) => Promise<void>;
+  onSavePrefs: (prefs: MobilePrefs) => Promise<void>;
+  onUnpair: () => void;
+}) {
   const theme = useTheme();
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const { width, height } = useWindowDimensions();
+  const landscape = Platform.OS === "ios" && width >= 640 && width > height;
   const gateway = useGateway(api, { onUnauthorized: onUnpair });
-  const call = useCall(gateway, nativeRtc, HOOKS);
+  const call = useCall(gateway, prefs.airPodsMute ? rtcWithAirPods : nativeRtc, {
+    beforeStart: async () => {
+      if (!voiceConsent) {
+        if (AppState.currentState !== "active" || !(await askForVoiceConsent())) {
+          throw new Error("Allow voice processing in Hark to start a call.");
+        }
+        await onSaveVoiceConsent(true);
+      }
+      await beforeCall(prefs.keepAwake);
+    },
+    afterEnd: afterCall,
+  });
   // A tap on the widget or the quick action starts the call, as the Call button below does.
-  useStartRequest({ paired: true, phase: call.phase }, () => void call.start());
+  useStartRequest({ paired: true, phase: call.phase }, () => {
+    if (!settingsOpen) return void call.start();
+    Alert.alert("Close Settings and call?", "Unsaved edits will be discarded.", [
+      { text: "Stay in Settings", style: "cancel" },
+      {
+        text: "Start call",
+        onPress: () => {
+          setSettingsOpen(false);
+          void call.start();
+        },
+      },
+    ]);
+  });
   // The CarPlay screen shows this call, and opening Hark there starts one.
   useCarPlay(gateway, call);
   const connected = gateway.connection === "connected";
@@ -58,6 +105,95 @@ export function HomeScreen({ api, onUnpair }: { api: HarkApi; onUnpair: () => vo
         ? toolLabel(gateway.toolActivity)
         : PHASE_LABEL[call.phase];
 
+  const notices = <Notices notices={gateway.notices} onDismiss={gateway.dismiss} />;
+  const voice = (
+    <View style={{ alignItems: "center", gap: landscape ? 8 : 12 }}>
+      <Orb phase={call.phase} levels={call.levels} size={landscape ? 128 : 200} />
+      {phaseText && (
+        <T tone="muted" size={14} accessibilityLiveRegion="polite">
+          {phaseText}
+          {call.muted ? " · Muted" : ""}
+        </T>
+      )}
+      {call.inCall ? (
+        prefs.showCaptions && (
+          <View style={{ minHeight: landscape ? undefined : 64, gap: 6, width: "100%" }}>
+            {call.captions.map((caption, index) => (
+              <T
+                key={index}
+                size={16}
+                tone={caption.role === "user" ? "muted" : "foreground"}
+                numberOfLines={3}
+                style={{ textAlign: "center" }}
+              >
+                {caption.text}
+              </T>
+            ))}
+          </View>
+        )
+      ) : (
+        <View style={{ alignItems: "center", gap: 12 }}>
+          <Button
+            round
+            size={landscape ? 50 : 56}
+            style={{ paddingHorizontal: 28, borderRadius: 28 }}
+            disabled={call.phase !== "idle"}
+            onPress={() => {
+              void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+              void call.start();
+            }}
+            accessibilityLabel="Start a voice call"
+          >
+            <IconPhone size={22} color="#fff" />
+            <T weight="medium" size={17} style={{ color: "#fff" }}>
+              Call
+            </T>
+          </Button>
+          <T tone="muted" size={14} style={{ textAlign: "center", maxWidth: 320 }}>
+            Ask what's running, start work in a project, or answer a thread's question. You'll hear
+            when threads finish.
+          </T>
+        </View>
+      )}
+    </View>
+  );
+  const activity = (
+    <>
+      {!call.inCall && gateway.inbox.length > 0 && (
+        <View
+          style={{
+            borderWidth: 1,
+            borderColor: theme.border,
+            borderRadius: 14,
+            backgroundColor: theme.card,
+            padding: 14,
+            gap: 8,
+          }}
+        >
+          <View>
+            <T weight="medium" size={14} accessibilityRole="header">
+              While you were away
+            </T>
+            <T tone="muted" size={12}>
+              Hark tells you about these at the start of your next call.
+            </T>
+          </View>
+          {gateway.inbox.map((item) => (
+            <Rich key={item.at + item.text} text={item.text} />
+          ))}
+        </View>
+      )}
+
+      <Threads threads={gateway.threads} />
+
+      {gateway.snapshot && (
+        <T tone="muted" size={12} style={{ paddingHorizontal: 4 }}>
+          {gateway.snapshot.minutesToday} min of voice today
+        </T>
+      )}
+    </>
+  );
+
   return (
     <SafeAreaView
       style={{ flex: 1, backgroundColor: theme.screen }}
@@ -65,7 +201,7 @@ export function HomeScreen({ api, onUnpair }: { api: HarkApi; onUnpair: () => vo
     >
       <View
         style={{
-          height: 52,
+          height: landscape ? 44 : 52,
           flexDirection: "row",
           alignItems: "center",
           justifyContent: "space-between",
@@ -78,38 +214,49 @@ export function HomeScreen({ api, onUnpair }: { api: HarkApi; onUnpair: () => vo
           <Logo size={24} />
           <T weight="semibold">Hark</T>
         </View>
-        <View
-          accessibilityLabel={
-            connected
-              ? signedIn
-                ? `Connected to T3 Code at ${host}`
-                : "Not signed in to T3 Code"
-              : "Reconnecting to the gateway"
-          }
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 6,
-            borderWidth: 1,
-            borderColor: theme.border,
-            borderRadius: 999,
-            paddingHorizontal: 10,
-            paddingVertical: 4,
-            maxWidth: "60%",
-          }}
-        >
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 4, maxWidth: "70%" }}>
           <View
+            accessibilityLabel={
+              connected
+                ? signedIn
+                  ? `Connected to T3 Code at ${host}`
+                  : "Not signed in to T3 Code"
+                : "Reconnecting to the gateway"
+            }
             style={{
-              width: 6,
-              height: 6,
-              borderRadius: 3,
-              backgroundColor:
-                connected && signedIn ? "#10b981" : connected ? "#f59e0b" : theme.muted,
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 6,
+              borderWidth: 1,
+              borderColor: theme.border,
+              borderRadius: 999,
+              paddingHorizontal: 10,
+              paddingVertical: 4,
+              flexShrink: 1,
             }}
-          />
-          <T tone="muted" size={12} numberOfLines={1}>
-            {connected ? host : "Reconnecting…"}
-          </T>
+          >
+            <View
+              style={{
+                width: 6,
+                height: 6,
+                borderRadius: 3,
+                backgroundColor:
+                  connected && signedIn ? "#10b981" : connected ? "#f59e0b" : theme.muted,
+              }}
+            />
+            <T tone="muted" size={12} numberOfLines={1}>
+              {connected ? host : "Reconnecting…"}
+            </T>
+          </View>
+          <Button
+            variant="ghost"
+            round
+            accessibilityRole="button"
+            accessibilityLabel="Settings"
+            onPress={() => setSettingsOpen(true)}
+          >
+            <IconSettings size={21} color={theme.foreground} />
+          </Button>
         </View>
       </View>
 
@@ -117,107 +264,59 @@ export function HomeScreen({ api, onUnpair }: { api: HarkApi; onUnpair: () => vo
         style={{ flex: 1 }}
         behavior={Platform.OS === "ios" ? "padding" : undefined}
       >
-        <ScrollView contentContainerStyle={{ padding: 16, gap: 20, paddingBottom: 32 }}>
-          <Notices notices={gateway.notices} onDismiss={gateway.dismiss} />
-
-          <View style={{ alignItems: "center", gap: 12 }}>
-            <Orb phase={call.phase} levels={call.levels} />
-            {phaseText && (
-              <T tone="muted" size={14} accessibilityLiveRegion="polite">
-                {phaseText}
-                {call.muted ? " · Muted" : ""}
-              </T>
-            )}
-            {call.inCall ? (
-              <View style={{ minHeight: 64, gap: 6, width: "100%" }}>
-                {call.captions.map((caption, index) => (
-                  <T
-                    key={index}
-                    size={16}
-                    tone={caption.role === "user" ? "muted" : "foreground"}
-                    numberOfLines={3}
-                    style={{ textAlign: "center" }}
-                  >
-                    {caption.text}
-                  </T>
-                ))}
-              </View>
-            ) : (
-              <View style={{ alignItems: "center", gap: 12 }}>
-                <Button
-                  round
-                  size={56}
-                  style={{ paddingHorizontal: 28, borderRadius: 28 }}
-                  disabled={call.phase !== "idle"}
-                  onPress={() => {
-                    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-                    void call.start();
-                  }}
-                  accessibilityLabel="Start a voice call"
-                >
-                  <IconPhone size={22} color="#fff" />
-                  <T weight="medium" size={17} style={{ color: "#fff" }}>
-                    Call
-                  </T>
-                </Button>
-                <T tone="muted" size={14} style={{ textAlign: "center", maxWidth: 320 }}>
-                  Ask what's running, start work in a project, or answer a thread's question. You'll
-                  hear when threads finish.
-                </T>
-              </View>
-            )}
-          </View>
-
-          {!call.inCall && gateway.inbox.length > 0 && (
-            <View
-              style={{
-                borderWidth: 1,
-                borderColor: theme.border,
-                borderRadius: 14,
-                backgroundColor: theme.card,
-                padding: 14,
-                gap: 8,
-              }}
+        {landscape ? (
+          <View style={{ flex: 1, flexDirection: "row" }}>
+            <ScrollView
+              style={{ flex: 1, borderRightWidth: 1, borderRightColor: theme.border }}
+              contentContainerStyle={{ padding: 16, gap: 16 }}
+              keyboardShouldPersistTaps="handled"
             >
-              <View>
-                <T weight="medium" size={14} accessibilityRole="header">
-                  While you were away
-                </T>
-                <T tone="muted" size={12}>
-                  Hark tells you about these at the start of your next call.
-                </T>
-              </View>
-              {gateway.inbox.map((item) => (
-                <Rich key={item.at + item.text} text={item.text} />
-              ))}
-            </View>
-          )}
-
-          <Threads threads={gateway.threads} />
-
-          <View
-            style={{ flexDirection: "row", justifyContent: "space-between", paddingHorizontal: 4 }}
-          >
-            <T tone="muted" size={12}>
-              {gateway.snapshot ? `${gateway.snapshot.minutesToday} min of voice today` : ""}
-            </T>
-            <Pressable onPress={onUnpair} hitSlop={8} accessibilityRole="button">
-              <T tone="muted" size={12} style={{ textDecorationLine: "underline" }}>
-                Unpair
-              </T>
-            </Pressable>
+              {notices}
+              {activity}
+            </ScrollView>
+            <ScrollView
+              style={{ flex: 1 }}
+              contentContainerStyle={{ flexGrow: 1, justifyContent: "center", padding: 16 }}
+              keyboardShouldPersistTaps="handled"
+            >
+              {voice}
+            </ScrollView>
           </View>
-        </ScrollView>
+        ) : (
+          <ScrollView
+            contentContainerStyle={{ padding: 16, gap: 20, paddingBottom: 32 }}
+            keyboardShouldPersistTaps="handled"
+          >
+            {notices}
+            {voice}
+            {activity}
+          </ScrollView>
+        )}
         {call.inCall && (
-          <CallBar
-            muted={call.muted}
-            ending={call.ending}
-            onMute={call.toggleMute}
-            onHangUp={() => void call.hangUp()}
-            onSend={(text) => void call.sendText(text)}
-          />
+          <View style={landscape ? { width: "50%", alignSelf: "flex-end" } : undefined}>
+            <CallBar
+              muted={call.muted}
+              ending={call.ending}
+              onMute={call.toggleMute}
+              onHangUp={() => void call.hangUp()}
+              onSend={(text) => void call.sendText(text)}
+            />
+          </View>
         )}
       </KeyboardAvoidingView>
+      {settingsOpen && (
+        <SettingsScreen
+          api={api}
+          pairedAddress={pairedAddress}
+          prefs={prefs}
+          voiceConsent={voiceConsent}
+          onSaveVoiceConsent={onSaveVoiceConsent}
+          inCall={call.inCall}
+          onSave={onSavePrefs}
+          onClose={() => setSettingsOpen(false)}
+          onUnpair={onUnpair}
+        />
+      )}
     </SafeAreaView>
   );
 }

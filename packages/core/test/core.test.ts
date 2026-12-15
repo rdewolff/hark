@@ -403,6 +403,48 @@ describe("startCall", () => {
     expect(events.at(-1)).toEqual({ type: "phase", phase: "closed", reason: "close_requested" });
   });
 
+  it("synchronizes platform mute and local controls without echoing or toggling twice", async () => {
+    const fake = fakeRtc();
+    const events: CallEvent[] = [];
+    let change!: (value: boolean) => void;
+    const stop = vi.fn();
+    const inputMute = {
+      observe(listener: typeof change) {
+        change = listener;
+        change(true);
+        return stop;
+      },
+      set: vi.fn((value: boolean) => value),
+    };
+    const call = await startCall(fakeApi(), { ...fake.rtc, inputMute }, (e) => events.push(e));
+    expect(call.muted).toBe(true);
+    expect(fake.track.enabled).toBe(false);
+    change(true);
+    change(false);
+    expect(fake.track.enabled).toBe(true);
+    expect(inputMute.set).not.toHaveBeenCalled();
+    call.mute(true);
+    expect(inputMute.set).toHaveBeenCalledWith(true);
+    change(true);
+    expect(events.filter((e) => e.type === "mute")).toEqual([
+      { type: "mute", muted: true },
+      { type: "mute", muted: false },
+      { type: "mute", muted: true },
+    ]);
+    inputMute.set.mockReturnValueOnce(true);
+    call.mute(false);
+    expect(fake.track.enabled).toBe(false);
+    call.mute(false);
+    expect(fake.track.enabled).toBe(true);
+    inputMute.set.mockReturnValueOnce(false);
+    call.mute(true);
+    expect(fake.track.enabled).toBe(false);
+    fake.dispatch("message", { type: "session.closed" });
+    expect(stop).toHaveBeenCalledTimes(1);
+    change(false);
+    expect(fake.track.enabled).toBe(false);
+  });
+
   it("closes when the gateway reports the call closed", async () => {
     const fake = fakeRtc();
     const call = await startCall(fakeApi(), fake.rtc, () => {});
@@ -422,7 +464,10 @@ describe("startCall", () => {
       throw new Error("bad answer");
     };
     const api = fakeApi();
-    await expect(startCall(api, fake.rtc, () => {})).rejects.toThrow("bad answer");
+    const stop = vi.fn();
+    const rtc = { ...fake.rtc, inputMute: { observe: () => stop, set: (value: boolean) => value } };
+    await expect(startCall(api, rtc, () => {})).rejects.toThrow("bad answer");
+    expect(stop).toHaveBeenCalledTimes(1);
     expect(api.endCall).toHaveBeenCalledWith("live_1");
     expect(fake.peer.close).toHaveBeenCalled();
   });

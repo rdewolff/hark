@@ -221,6 +221,10 @@ export function useCall(gateway: GatewayState, rtc: Rtc, hooks: CallHooks = {}) 
     try {
       await hooksRef.current.beforeStart?.();
       callRef.current = await startCall(api, rtc, (event) => {
+        if (event.type === "mute") {
+          setMuted(event.muted);
+          return;
+        }
         if (event.type === "caption") {
           setCaptions((current) => nextCaptions(current, event));
           return;
@@ -259,7 +263,6 @@ export function useCall(gateway: GatewayState, rtc: Rtc, hooks: CallHooks = {}) 
     const call = callRef.current;
     if (!call) return;
     call.mute(!call.muted);
-    setMuted(call.muted);
   }, []);
 
   const sendText = useCallback(
