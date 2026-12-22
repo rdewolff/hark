@@ -48,9 +48,13 @@ export function Threads({
     <View style={{ gap: 8 }}>
       <View
         ref={ref}
+        accessible
+        accessibilityRole="header"
+        accessibilityLabel="Threads"
+        accessibilityValue={threads.length > 0 ? { text: String(threads.length) } : undefined}
         style={{ flexDirection: "row", justifyContent: "space-between", paddingHorizontal: 4 }}
       >
-        <T weight="medium" size={14} accessibilityRole="header">
+        <T weight="medium" size={14}>
           Threads
         </T>
         {threads.length > 0 && (

@@ -114,12 +114,16 @@ export function HomeScreen({
     pressed.current = false;
   }, [insideId]);
 
-  // Notices are at the top: an error that answers a tap further down must be seen.
   const scroll = useRef<ScrollViewInstance>(null);
-  const lastError = gateway.notices.filter((notice) => notice.level === "error").at(-1)?.id;
-  useEffect(() => {
-    if (lastError !== undefined) scroll.current?.scrollTo({ y: 0 });
-  }, [lastError]);
+  /** Runs a move asked for with a button. */
+  const press = async (move: Promise<boolean>) => {
+    pressed.current = true;
+    void Haptics.selectionAsync();
+    if (await move) return;
+    // The notice that says why is at the top.
+    pressed.current = false;
+    scroll.current?.scrollTo({ y: 0 });
+  };
 
   const phaseText =
     call.phase === "idle"
@@ -230,15 +234,7 @@ export function HomeScreen({
         <Threads
           ref={place}
           threads={gateway.threads}
-          onEnter={
-            call.canEnter
-              ? (threadId) => {
-                  pressed.current = true;
-                  void Haptics.selectionAsync();
-                  void call.enterThread(threadId);
-                }
-              : undefined
-          }
+          onEnter={call.canEnter ? (threadId) => void press(call.enterThread(threadId)) : undefined}
           entering={call.movingTo}
           ending={call.ending}
         />
@@ -323,11 +319,7 @@ export function HomeScreen({
           ref={place}
           focus={focus}
           disabled={call.movingTo !== undefined || call.ending}
-          onLeave={() => {
-            pressed.current = true;
-            void Haptics.selectionAsync();
-            void call.leaveThread();
-          }}
+          onLeave={() => void press(call.leaveThread())}
         />
       )}
 

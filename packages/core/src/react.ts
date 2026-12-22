@@ -308,18 +308,23 @@ export function useCall(gateway: GatewayState, rtc: Rtc, hooks: CallHooks = {}) 
     [notify],
   );
 
-  /** Goes into a thread, or back to all of them. `gateway.focus` changes once it is done. */
+  /**
+   * Goes into a thread, or back to all of them. `gateway.focus` changes once it is done. Resolves
+   * to whether it worked.
+   */
   const move = useCallback(
-    async (threadId: string | null) => {
+    async (threadId: string | null): Promise<boolean> => {
       const call = callRef.current;
-      if (!call || moving.current || hangingUp.current === call) return;
+      if (!call || moving.current || hangingUp.current === call) return false;
       moving.current = call;
       setMovingTo(threadId);
       try {
         await api.focus(call.callId, threadId);
+        return true;
       } catch (error) {
         if (callRef.current === call && hangingUp.current !== call)
           notify("error", describeError(error, audienceRef.current));
+        return false;
       } finally {
         // The answer can come after the next call started: that one has its own moves.
         if (moving.current === call) {
