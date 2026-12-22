@@ -435,6 +435,8 @@ It stays the same Live session. The gateway sends `session.update` with another 
 | Voice        | `session.instructions.append` with fixed text, on the way in and out. Thread text never goes there (§9).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | News         | The thread's own is said as "The thread says: …". Other threads' goes to `inbox`; leaving tells it (1,400 characters shared between the items, at least 160 each, in as many announcements as it takes) and empties it. After a hang-up inside, it waits for the next call.                                                                                                                                                                                                                                                                                                                             |
 
+Checked against OpenAI on 2026-12-22 with a read-only sign-in: `session.update` was acknowledged in about 0.2 s in both directions, by button and by voice, and the backend then used the tools of where the call was. Sending a message from inside a thread was not part of that check.
+
 "We're done" leaves the thread; in the overview it hangs up. "Hang up" always hangs up. A new call starts among all threads.
 
 ---
@@ -628,6 +630,8 @@ Same three states as web. What the native app adds, and the reason it exists:
 - The call survives screen lock and app switch. iOS: `UIBackgroundModes: ["audio"]` with the voice audio session. Android: a foreground service of type `microphone` (`react-native-background-actions`, declared by `plugins/with-call-service.js`) with an ongoing notification that returns to the call when tapped. That library offers no notification actions, so Mute and Hang up stay in the app.
 - Audio routes to Bluetooth and wired headsets when present, else the loudspeaker (`react-native-incall-manager` in its `video` mode, whose default route is the speaker).
 - The gateway URL comes from the QR; no typing.
+
+During a call each thread row has an **Enter** button beside its link, not inside it: VoiceOver reads a link as one element. Inside a thread (§5.11), a bar under the header names it and leads back to **All threads**, its last message takes the place of the list, and the orb is smaller, held by a second ring. On its side, a phone draws the orb smaller still and shows only the last caption, on two lines, so that it fits under the bar. A gateway older than 0.3.0 sends no `focus`, and the buttons stay hidden.
 
 `rtc` is `react-native-webrtc`'s `RTCPeerConnection` and `mediaDevices.getUserMedia`. No other platform code in the call path.
 

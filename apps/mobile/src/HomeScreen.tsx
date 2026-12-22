@@ -2,13 +2,16 @@ import { type HarkApi, PHASE_LABEL, toolLabel } from "@hark/core";
 import { useCall, useGateway } from "@hark/core/react";
 import { IconPhone, IconSettings } from "@tabler/icons-react-native";
 import * as Haptics from "expo-haptics";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
+  AccessibilityInfo,
   Alert,
   AppState,
+  type HostInstance,
   KeyboardAvoidingView,
   Platform,
   ScrollView,
+  type ScrollViewInstance,
   useWindowDimensions,
   View,
 } from "react-native";
@@ -21,6 +24,7 @@ import { CallBar } from "./components/CallBar";
 import { Logo } from "./components/Logo";
 import { Notices, Rich } from "./components/Notices";
 import { Orb } from "./components/Orb";
+import { ThreadBar, ThreadMessage } from "./components/ThreadFocus";
 import { Threads } from "./components/Threads";
 import { Button, T } from "./components/ui";
 import { nativeRtc } from "./rtc";
@@ -82,6 +86,7 @@ export function HomeScreen({
   });
   // The CarPlay screen shows this call, and opening Hark there starts one.
   useCarPlay(gateway, call);
+  const { focus } = call;
   const connected = gateway.connection === "connected";
   const signedIn = gateway.snapshot?.environment.signedIn ?? false;
   const host = gateway.snapshot?.environment.origin
@@ -98,32 +103,71 @@ export function HomeScreen({
     return () => subscription.remove();
   }, [refresh]);
 
+  // Entering or leaving with a button takes the button off the screen: VoiceOver goes on from what
+  // took its place, not from the top.
+  const place = useRef<HostInstance>(null);
+  const pressed = useRef(false);
+  const insideId = focus?.threadId;
+  useEffect(() => {
+    if (pressed.current && place.current)
+      AccessibilityInfo.sendAccessibilityEvent(place.current, "focus");
+    pressed.current = false;
+  }, [insideId]);
+
+  const scroll = useRef<ScrollViewInstance>(null);
+  /** Runs a move asked for with a button. */
+  const press = async (move: Promise<boolean>) => {
+    pressed.current = true;
+    void Haptics.selectionAsync();
+    if (await move) return;
+    // The notice that says why is at the top.
+    pressed.current = false;
+    scroll.current?.scrollTo({ y: 0 });
+  };
+
   const phaseText =
     call.phase === "idle"
       ? null
       : call.phase === "working" && gateway.toolActivity
         ? toolLabel(gateway.toolActivity)
         : PHASE_LABEL[call.phase];
+  const listening = call.phase === "listening" || call.phase === "standby";
+  /** Whom the call is with, once there is a choice. */
+  const scope =
+    !listening || gateway.focus === undefined
+      ? ""
+      : focus
+        ? " · this thread only"
+        : " · all threads";
+
+  /** On its side, a phone has little room for the voice column once the thread bar shows. */
+  const tight = landscape && height < 500 && focus !== null;
 
   const notices = <Notices notices={gateway.notices} onDismiss={gateway.dismiss} />;
   const voice = (
     <View style={{ alignItems: "center", gap: landscape ? 8 : 12 }}>
-      <Orb phase={call.phase} levels={call.levels} size={landscape ? 128 : 200} />
+      <Orb
+        phase={call.phase}
+        levels={call.levels}
+        size={tight ? 92 : landscape ? 128 : 200}
+        inside={focus !== null}
+      />
       {phaseText && (
-        <T tone="muted" size={14} accessibilityLiveRegion="polite">
+        <T tone="muted" size={14} accessibilityLiveRegion="polite" style={{ textAlign: "center" }}>
           {phaseText}
+          {scope}
           {call.muted ? " · Muted" : ""}
         </T>
       )}
       {call.inCall ? (
         prefs.showCaptions && (
           <View style={{ minHeight: landscape ? undefined : 64, gap: 6, width: "100%" }}>
-            {call.captions.map((caption, index) => (
+            {(tight ? call.captions.slice(-1) : call.captions).map((caption, index) => (
               <T
                 key={index}
                 size={16}
                 tone={caption.role === "user" ? "muted" : "foreground"}
-                numberOfLines={3}
+                numberOfLines={tight ? 2 : 3}
                 style={{ textAlign: "center" }}
               >
                 {caption.text}
@@ -184,7 +228,17 @@ export function HomeScreen({
         </View>
       )}
 
-      <Threads threads={gateway.threads} />
+      {focus ? (
+        <ThreadMessage focus={focus} waiting={gateway.inbox.length} />
+      ) : (
+        <Threads
+          ref={place}
+          threads={gateway.threads}
+          onEnter={call.canEnter ? (threadId) => void press(call.enterThread(threadId)) : undefined}
+          entering={call.movingTo}
+          ending={call.ending}
+        />
+      )}
 
       {gateway.snapshot && (
         <T tone="muted" size={12} style={{ paddingHorizontal: 4 }}>
@@ -260,6 +314,15 @@ export function HomeScreen({
         </View>
       </View>
 
+      {focus && (
+        <ThreadBar
+          ref={place}
+          focus={focus}
+          disabled={call.movingTo !== undefined || call.ending}
+          onLeave={() => void press(call.leaveThread())}
+        />
+      )}
+
       <KeyboardAvoidingView
         style={{ flex: 1 }}
         behavior={Platform.OS === "ios" ? "padding" : undefined}
@@ -267,6 +330,7 @@ export function HomeScreen({
         {landscape ? (
           <View style={{ flex: 1, flexDirection: "row" }}>
             <ScrollView
+              ref={scroll}
               style={{ flex: 1, borderRightWidth: 1, borderRightColor: theme.border }}
               contentContainerStyle={{ padding: 16, gap: 16 }}
               keyboardShouldPersistTaps="handled"
@@ -284,6 +348,7 @@ export function HomeScreen({
           </View>
         ) : (
           <ScrollView
+            ref={scroll}
             contentContainerStyle={{ padding: 16, gap: 20, paddingBottom: 32 }}
             keyboardShouldPersistTaps="handled"
           >
@@ -297,6 +362,7 @@ export function HomeScreen({
             <CallBar
               muted={call.muted}
               ending={call.ending}
+              inside={focus !== null}
               onMute={call.toggleMute}
               onHangUp={() => void call.hangUp()}
               onSend={(text) => void call.sendText(text)}

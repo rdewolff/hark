@@ -13,12 +13,15 @@ import { Button } from "./ui";
 export function CallBar({
   muted,
   ending,
+  inside,
   onMute,
   onHangUp,
   onSend,
 }: {
   muted: boolean;
   ending: boolean;
+  /** The call is inside a thread: what is typed is for it. */
+  inside: boolean;
   onMute: () => void;
   onHangUp: () => void;
   onSend: (text: string) => void;
@@ -77,7 +80,7 @@ export function CallBar({
           value={text}
           onChangeText={setText}
           onSubmitEditing={send}
-          placeholder="Type instead of talking…"
+          placeholder={inside ? "Message this thread…" : "Type instead of talking…"}
           placeholderTextColor={theme.muted}
           returnKeyType="send"
           accessibilityLabel="Message"

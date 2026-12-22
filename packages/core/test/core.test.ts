@@ -70,6 +70,22 @@ describe("HarkApi", () => {
     await expect(api.state()).rejects.toMatchObject({ code: "network" });
   });
 
+  it("gives up on a move into a thread that is never answered", async () => {
+    vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+      expect(ms).toBeGreaterThan(30_000); // longer than the gateway's own wait for T3 Code
+      return AbortSignal.abort(new DOMException("timed out", "TimeoutError"));
+    });
+    const api = new HarkApi({
+      baseUrl: "http://gw",
+      fetchImpl: ((_url: string, init?: RequestInit) =>
+        new Promise((_resolve, reject) => {
+          if (init?.signal?.aborted) reject(init.signal.reason as Error);
+        })) as typeof fetch,
+    });
+    await expect(api.focus("call", "thread")).rejects.toMatchObject({ code: "network" });
+    vi.restoreAllMocks();
+  });
+
   it("sends a turn as JSON text or as a recording", async () => {
     const sent: Array<{ url: string; init: RequestInit }> = [];
     const api = new HarkApi({

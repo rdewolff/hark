@@ -19,6 +19,7 @@ export function ThreadList({
   threads,
   onEnter,
   entering,
+  ending = false,
   ref,
 }: {
   threads: ThreadCard[];
@@ -26,6 +27,8 @@ export function ThreadList({
   onEnter?: ((threadId: string) => void) | undefined;
   /** The thread being entered. */
   entering?: string | null | undefined;
+  /** The call is being hung up. */
+  ending?: boolean;
   ref?: Ref<HTMLElement>;
 }) {
   const now = useNow(30_000);
@@ -98,7 +101,7 @@ export function ThreadList({
                     variant="outline"
                     size="sm"
                     className="me-3"
-                    disabled={entering !== undefined}
+                    disabled={entering !== undefined || ending}
                     onClick={() => onEnter(thread.threadId)}
                     aria-label={`Enter ${thread.title}`}
                     title="Talk with this thread only"

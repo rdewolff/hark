@@ -35,6 +35,9 @@ export type TurnRequest = (
   | { audio: Blob | ArrayBuffer; type: TurnAudioType }
 ) & { speak?: boolean; answers?: string };
 
+/** How long to wait for a move into or out of a thread: the gateway reads T3 Code first. */
+const FOCUS_TIMEOUT_MS = 45_000;
+
 /** The gateway's HTTP API. */
 export class HarkApi {
   readonly baseUrl: string;
@@ -48,11 +51,12 @@ export class HarkApi {
   }
 
   /** One JSON request; errors become `HarkError`s with the gateway's code. */
-  request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  request<T>(method: string, path: string, body?: unknown, timeoutMs?: number): Promise<T> {
     return this.send<T>(
       method,
       path,
       body === undefined ? undefined : { body: JSON.stringify(body), type: "application/json" },
+      timeoutMs,
     );
   }
 
@@ -60,6 +64,7 @@ export class HarkApi {
     method: string,
     path: string,
     payload?: { body: string | Blob | ArrayBuffer; type: string },
+    timeoutMs?: number,
   ): Promise<T> {
     let response: Response;
     try {
@@ -70,6 +75,7 @@ export class HarkApi {
           ...(this.token ? { authorization: `Bearer ${this.token}` } : {}),
         },
         ...(payload ? { body: payload.body } : {}),
+        ...(timeoutMs === undefined ? {} : { signal: AbortSignal.timeout(timeoutMs) }),
       });
     } catch (error) {
       throw new HarkError("network", error instanceof Error ? error.message : "Network error");
@@ -122,7 +128,12 @@ export class HarkApi {
 
   /** Takes the call into one thread, or back to all of them (`null`). */
   focus(callId: string, threadId: string | null): Promise<void> {
-    return this.request("PUT", `/v1/calls/${encodeURIComponent(callId)}/focus`, { threadId });
+    return this.request(
+      "PUT",
+      `/v1/calls/${encodeURIComponent(callId)}/focus`,
+      { threadId },
+      FOCUS_TIMEOUT_MS,
+    );
   }
 
   endCall(callId: string): Promise<void> {
