@@ -58,7 +58,7 @@ export function remoteClient(
       if (!pathname.startsWith("/v1/")) return assets.fetch(request);
       if (pathname === "/v1/pair" && request.method === "POST")
         return pair((await request.json()).code);
-      if (!/^\/v1\/(state|events|inbox|turns|calls(\/[\w-]+(\/text)?)?)$/.test(pathname))
+      if (!/^\/v1\/(state|events|inbox|turns|calls(\/[\w-]+(\/(text|focus))?)?)$/.test(pathname))
         return new Response(null, { status: 404 });
       if (!token)
         return Response.json(

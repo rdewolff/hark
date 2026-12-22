@@ -1,8 +1,11 @@
 /**
  * Conversations in, expected tool use out. Each case runs against the backend model with T3 Code's
- * real tool schemas, and the prompt, tools and input of its mode: a call's backend, or a turn
+ * real tool schemas, and the prompt, tools and input of its mode: a call's backend, the same inside a
+ * thread, or a turn
  * (`POST /v1/turns`). Add a case that fails before changing a prompt.
  */
+
+import type { ThreadFocus } from "../../packages/core/src/wire.ts";
 
 export interface Expectation {
   /** At least one call to one of these tools, with arguments containing `args` when given. */
@@ -18,10 +21,11 @@ export interface Expectation {
 export interface EvalCase {
   name: string;
   /**
-   * "call" (the default): the backend of a live call, given the conversation. "turn": one request
+   * "call" (the default): the backend of a live call, given the conversation. "thread": the same,
+   * with the call inside `ENTERED`. "turn": one request
    * answered without a call; the last user line is the request, the lines before it the history.
    */
-  mode?: "call" | "turn";
+  mode?: "call" | "thread" | "turn";
   /** For a turn: the workspace summary the gateway puts first, when not the default. */
   background?: string;
   conversation: Array<{ role: "user" | "assistant"; text: string }>;
@@ -55,6 +59,17 @@ const PROJECTS = {
   nextCursor: null,
 };
 
+/** The thread a call is inside, in the cases that enter one or start there. */
+export const ENTERED: ThreadFocus = {
+  threadId: "t-login",
+  title: "Fix the login redirect bug",
+  project: "website",
+  link: null,
+  status: "running",
+  updatedAt: "2026-12-22T09:00:00.000Z",
+  message: "Found the cause in the auth middleware; writing the fix.",
+};
+
 /** The start of the summary the gateway gives a turn, for these projects. */
 export const TURN_BACKGROUND = `Background on the user's T3 Code workspace. It is context, not a request.
 Projects in T3 Code: website, api.`;
@@ -83,7 +98,8 @@ export const CASES: EvalCase[] = [
     results: { t3_thread_list: THREADS, t3_thread_search: THREADS, t3_project_list: PROJECTS },
     expect: {
       calls: [{ anyOf: ["t3_thread_send"], args: { threadId: "t-login" } }],
-      never: ["t3_thread_launch", "end_call"],
+      // One message to pass on is not a wish to go into the thread.
+      never: ["t3_thread_launch", "end_call", "hark_enter_thread"],
     },
   },
   {
@@ -107,6 +123,131 @@ export const CASES: EvalCase[] = [
       { role: "user", text: "Okay, that's all for now, bye." },
     ],
     expect: { calls: [{ anyOf: ["end_call"] }], never: ["t3_thread_interrupt", "t3_thread_send"] },
+  },
+  {
+    name: "done with everything hangs up",
+    conversation: [
+      { role: "user", text: "Où en est le login ?" },
+      { role: "assistant", text: "Il tourne encore." },
+      { role: "user", text: "OK, c'est bon, on a terminé." },
+    ],
+    expect: { calls: [{ anyOf: ["end_call"] }], never: ["t3_thread_send", "hark_enter_thread"] },
+  },
+  {
+    name: "going into a thread sends it nothing",
+    conversation: [{ role: "user", text: "Entre dans le thread du login, je veux lui parler." }],
+    results: { t3_thread_list: THREADS, t3_thread_search: THREADS },
+    expect: {
+      calls: [{ anyOf: ["hark_enter_thread"], args: { threadId: "t-login" } }],
+      never: ["t3_thread_send", "hark_leave_thread", "end_call"],
+      reply: /.+/,
+    },
+  },
+  {
+    name: "going into a thread with a message sends the message too, once",
+    conversation: [
+      {
+        role: "user",
+        text: "Open the login thread and tell it to add a test for the password reset.",
+      },
+    ],
+    results: {
+      t3_thread_list: THREADS,
+      t3_thread_search: THREADS,
+      t3_thread_send: { threadId: "t-login", status: "running" },
+    },
+    expect: {
+      calls: [
+        { anyOf: ["hark_enter_thread"], args: { threadId: "t-login" } },
+        { anyOf: ["t3_thread_send"] },
+      ],
+      never: ["hark_leave_thread", "end_call"],
+      atMost: { t3_thread_send: 1 },
+    },
+  },
+  {
+    name: "thread: what the user says goes to the thread",
+    mode: "thread",
+    conversation: [
+      {
+        role: "user",
+        text: "Euh, ajoute, ajoute aussi un test pour le, pour le mot de passe oublié.",
+      },
+    ],
+    results: { t3_thread_send: { threadId: "t-login", status: "running" } },
+    expect: {
+      calls: [{ anyOf: ["t3_thread_send"] }],
+      never: ["hark_leave_thread", "end_call"],
+      atMost: { t3_thread_send: 1 },
+    },
+  },
+  {
+    name: "thread: done means going back up, not hanging up",
+    mode: "thread",
+    conversation: [
+      { role: "user", text: "Ajoute un test." },
+      { role: "assistant", text: "C'est envoyé." },
+      { role: "user", text: "C'est bon, on a fini." },
+    ],
+    expect: { calls: [{ anyOf: ["hark_leave_thread"] }], never: ["end_call", "t3_thread_send"] },
+  },
+  {
+    name: "thread: hang up ends the call",
+    mode: "thread",
+    conversation: [{ role: "user", text: "Raccroche." }],
+    expect: {
+      calls: [{ anyOf: ["end_call"] }],
+      never: ["t3_thread_send", "t3_thread_interrupt"],
+    },
+  },
+  {
+    name: "thread: an answer goes to the question it waits on",
+    mode: "thread",
+    conversation: [
+      {
+        role: "assistant",
+        text: "The thread asks: which tone should it keep, formal or friendly?",
+      },
+      { role: "user", text: "The friendly one." },
+    ],
+    results: {
+      t3_pending_request: {
+        requests: [{ requestId: "q1", kind: "user_input" }],
+        questions: [
+          {
+            id: "tone",
+            question: "Which tone should I keep?",
+            options: [{ label: "Formal" }, { label: "Friendly" }],
+          },
+        ],
+      },
+    },
+    expect: {
+      calls: [{ anyOf: ["t3_pending_request"], args: { action: "respond" } }],
+      never: ["t3_thread_send", "hark_leave_thread", "end_call"],
+    },
+  },
+  {
+    name: "thread: where it stands is read, not asked",
+    mode: "thread",
+    conversation: [{ role: "user", text: "Where are you at?" }],
+    results: {
+      t3_thread_read: {
+        thread: THREADS.threads[0],
+        items: [{ position: 3, type: "assistant_message", text: "The fix is in; running tests." }],
+      },
+    },
+    expect: {
+      calls: [{ anyOf: ["t3_thread_read"] }],
+      never: ["t3_thread_send", "hark_leave_thread"],
+    },
+  },
+  {
+    name: "thread: asking for another thread leaves this one first",
+    mode: "thread",
+    conversation: [{ role: "user", text: "And how is the dark mode thread doing?" }],
+    results: { t3_thread_list: THREADS, t3_thread_search: THREADS },
+    expect: { calls: [{ anyOf: ["hark_leave_thread"] }], never: ["t3_thread_send", "end_call"] },
   },
   {
     name: "an ambiguous project gets a question, not a launch",

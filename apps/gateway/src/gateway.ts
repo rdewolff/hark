@@ -5,18 +5,21 @@ import type {
   GatewaySnapshot,
   NoticeCode,
   RelayCallResult,
+  ThreadFocus,
   TurnResult,
 } from "@hark/core/wire";
 
 import { describeNotice } from "@hark/core/messages";
 
 import { answer, beforeDeadline, turnInput } from "./brain.ts";
-import { CallSession, type CallDeps, type LiveInputMessage } from "./call.ts";
+import { APPEND_CHARS, CallSession, type CallDeps, type LiveInputMessage } from "./call.ts";
+import { describeFocus, enteredResult, leftResult } from "./focus.ts";
 import { Hub } from "./hub.ts";
 import { type LiveEndpoint, LiveError, safetyIdentifier } from "./live.ts";
 import { log } from "./log.ts";
-import { Milestones } from "./milestones.ts";
+import { Milestones, type ThreadNews } from "./milestones.ts";
 import { OpenAIError, speechVoice, synthesize, transcribe } from "./openai.ts";
+import { ENTERED_THREAD, LEFT_THREAD } from "./prompts.ts";
 import { MAX_CHUNKS_AHEAD, RELAY_AUDIO, type RELAY_TIMING } from "./relay.ts";
 import {
   configPath,
@@ -32,7 +35,7 @@ import {
   VERSION,
 } from "./state.ts";
 import { type HarkContext, signIn } from "./service.ts";
-import { type AccessLevel, T3AuthError, T3Client, T3UnreachableError } from "./t3.ts";
+import { type AccessLevel, T3AuthError, T3Client, T3RpcError, T3UnreachableError } from "./t3.ts";
 import {
   defaultRun,
   locateT3,
@@ -41,8 +44,22 @@ import {
   signedInLocally,
   type T3Target,
 } from "./t3-locate.ts";
-import { Threads } from "./threads.ts";
-import { voiceTools, backendTools, toolPolicy, ToolRunner, truncate, TurnGate } from "./tools.ts";
+import {
+  lastAssistantText,
+  speakable,
+  Threads,
+  type ThreadShell,
+  threadStatus,
+} from "./threads.ts";
+import {
+  voiceTools,
+  backendTools,
+  threadTools,
+  toolPolicy,
+  ToolRunner,
+  truncate,
+  TurnGate,
+} from "./tools.ts";
 import type { McpTool } from "./t3.ts";
 
 export type GatewayErrorCode =
@@ -53,6 +70,7 @@ export type GatewayErrorCode =
   | "t3_auth_expired"
   | "no_speech"
   | "turn_failed"
+  | "move_failed"
   | "unauthorized"
   | "not_found"
   | "call_ending"
@@ -134,6 +152,12 @@ export const TURN_TIMING = {
   cardsMs: 2_000,
 };
 
+/** How much of a thread's last message is said and shown when the call enters it. */
+const LAST_MESSAGE_CHARS = 600;
+/** How long entering a thread waits for its second read. */
+const REREAD_MS = 2_000;
+/** What other threads reported meanwhile, shared between them when the user leaves a thread. */
+const HELD_CHARS = 1_400;
 const SEED_TURNS = 20;
 const SEED_SUMMARY_CHARS = 1_500;
 const EXPIRY_WARNING_MS = 7 * 86_400_000;
@@ -160,6 +184,10 @@ export class Gateway {
   private call: CallSession | undefined;
   /** The device that started the open call; its revocation ends the call. */
   private callDevice: string | undefined;
+  /** The thread the open call is inside, with the last thing it said. */
+  private inside: { threadId: string; message: string | null } | undefined;
+  /** Entering and leaving threads runs one at a time, so the last request is where the call ends. */
+  private moves: Promise<unknown> = Promise.resolve();
   /** Call setups run one at a time, so two quick taps cannot leave a call running unseen. */
   private setup: Promise<unknown> = Promise.resolve();
   /** Turns run one at a time, so each sees the conversation and the confirm gates in order. */
@@ -195,11 +223,14 @@ export class Gateway {
       threads: this.threads,
       t3: () => this.t3(),
       announce: () => this.config.announce,
-      deliver: (text) => this.deliver(text),
+      deliver: (text, news) => this.deliver(text, news),
       onAuthExpired: () => this.authExpired(),
     });
     this.hub.subscribe((event) => {
-      if (event.type === "threads") this.call?.recheckStandby();
+      if (event.type === "threads") {
+        this.call?.recheckStandby();
+        if (this.inside) this.emitFocus();
+      }
       // A relay client reads these on its call's stream, with no second connection.
       if (event.type === "tool" || event.type === "notice") this.call?.relayHub(event);
     });
@@ -460,11 +491,25 @@ export class Gateway {
     return key;
   }
 
-  /** Says it in the open call, or keeps it for the next one. */
-  deliver(text: string): void {
-    if (this.call?.isOpen && this.call.state !== "connecting" && this.call.state !== "closing") {
-      this.call.announce(text);
-      return;
+  /**
+   * Says it in the open call, or keeps it for the next one. Inside a thread, only what that thread
+   * reports is said; the rest is kept until the user leaves it (`leaveThread`).
+   */
+  deliver(text: string, news?: ThreadNews): void {
+    const call = this.call;
+    if (call?.isOpen && call.state !== "connecting" && call.state !== "closing") {
+      if (!this.inside) {
+        call.announce(text);
+        return;
+      }
+      if (news?.threadId === this.inside.threadId) {
+        call.announce(news.said, text);
+        if (news.message) {
+          this.inside.message = news.message;
+          this.emitFocus();
+        }
+        return;
+      }
     }
     this.store.state.inbox.push({ at: new Date().toISOString(), text });
     this.store.save();
@@ -500,6 +545,7 @@ export class Gateway {
         : null,
       threads: this.threads.list(),
       inbox: this.store.state.inbox,
+      focus: this.focus(),
       minutesToday: Math.round((seconds / 60) * 10) / 10,
     };
   }
@@ -696,6 +742,7 @@ export class Gateway {
         endpoint: { apiKey, baseUrl: this.config.live.baseUrl },
         config: this.config,
         tools: backendTools(tools, policy),
+        threadTools: threadTools(tools, policy),
         policy,
         input,
         safetyId: safetyIdentifier(deviceId),
@@ -714,6 +761,14 @@ export class Gateway {
           this.store.state.turns.push(turn);
           this.store.save();
         },
+        onMove: (moving, threadId) => this.moveByVoice(moving, threadId),
+        onThreadRefused: (refused) => {
+          const text = "OpenAI refused the settings for talking with one thread.";
+          this.hub.emit({ type: "notice", level: "error", text });
+          void this.move(refused, null, `${text} The call is back to all threads.`).catch((error) =>
+            log.warn(`could not leave the thread: ${(error as Error).message}`),
+          );
+        },
         onToolActivity: (name, state) => this.hub.emit({ type: "tool", name, state }),
         onToolResult: (name, args, result) => this.threads.onToolResult(name, args, result),
         onNotice: (level, text) => this.hub.emit({ type: "notice", level, text }),
@@ -724,6 +779,7 @@ export class Gateway {
           if (this.call?.callId === summary.callId) {
             this.call = undefined;
             this.callDevice = undefined;
+            this.clearFocus();
           }
           // Announcements the call never got to say are kept for the next one.
           for (const text of unsent) this.deliver(text);
@@ -744,6 +800,8 @@ export class Gateway {
     const previous = this.call;
     this.call = call;
     this.callDevice = deviceId;
+    // A new call is about all threads, wherever the one before was.
+    this.clearFocus();
     if (previous?.isOpen) void previous.close("replaced");
     this.hub.emit({ type: "call", callId: call.callId, state: call.state });
     if (startedEarly) tellInbox(startedEarly);
@@ -754,6 +812,153 @@ export class Gateway {
     if (!this.call?.isOpen || this.call.callId !== callId)
       throw new GatewayError("not_found", "No such call.", 404);
     return this.call;
+  }
+
+  /** What clients show of the thread the call is inside. */
+  private focus(): ThreadFocus | null {
+    const card = this.inside && this.threads.get(this.inside.threadId);
+    return card ? { ...card, message: this.inside!.message } : null;
+  }
+
+  private emitFocus(): void {
+    this.hub.emit({ type: "focus", focus: this.focus() });
+  }
+
+  private clearFocus(): void {
+    if (!this.inside) return;
+    this.inside = undefined;
+    this.emitFocus();
+  }
+
+  /** Takes the call into one thread, or back to all of them (`null`), at a client's request. */
+  async focusCall(callId: string, threadId: string | null): Promise<void> {
+    const call = this.openCall(callId);
+    if (call.state === "closing") throw new GatewayError("call_ending", "The call is ending.", 409);
+    try {
+      await this.move(
+        call,
+        threadId,
+        threadId === null
+          ? "The user left the thread in the app: the call is back to all their threads."
+          : "The user opened a thread in the app, and the call is now inside it.",
+      );
+    } catch (error) {
+      if (error instanceof GatewayError) throw error;
+      const message = (error as Error).message;
+      if (error instanceof T3AuthError) throw new GatewayError("t3_auth_expired", message, 503);
+      if (error instanceof T3UnreachableError)
+        throw new GatewayError("t3_unreachable", message, 503);
+      if (error instanceof T3RpcError) {
+        log.warn(`could not enter thread ${threadId}: ${message}`);
+        throw new GatewayError("not_found", "T3 Code couldn't open that thread.", 404);
+      }
+      throw new GatewayError("move_failed", message, 502);
+    }
+  }
+
+  /** The same, asked aloud. The result is for the backend, which answers the user. */
+  private async moveByVoice(call: CallSession, threadId: string | null): Promise<string> {
+    const focus = await this.move(call, threadId, null);
+    return focus ? enteredResult(focus) : leftResult();
+  }
+
+  /** `intro` opens what the voice says about the move; `null` when the backend says it. */
+  private move(
+    call: CallSession,
+    threadId: string | null,
+    intro: string | null,
+  ): Promise<ThreadFocus | null> {
+    const next = this.moves.then(() =>
+      threadId === null ? this.leaveThread(call, intro) : this.enterThread(call, threadId, intro),
+    );
+    this.moves = next.catch(() => undefined);
+    return next;
+  }
+
+  private async enterThread(
+    call: CallSession,
+    threadId: string,
+    intro: string | null,
+  ): Promise<ThreadFocus | null> {
+    const known = this.threads.get(threadId);
+    const { thread, message: last } = await this.look(threadId);
+    if (thread.parentThreadId)
+      throw new GatewayError(
+        "bad_request",
+        "That thread belongs to a sub-agent. Only the thread that started it can be entered.",
+        400,
+      );
+    const project = await this.threads.projectName(thread.projectId);
+    await call.setThread(threadId);
+    // From here on, what the thread reports finds the call inside, and a card to report it on.
+    const wasInside = this.inside !== undefined;
+    let message = last;
+    const inside = { threadId, message };
+    this.inside = inside;
+    let card = this.threads.upsert(threadId, {
+      ...(thread.title ? { title: thread.title } : {}),
+      project,
+      link: thread.link ?? null,
+      // What it reported since that read is newer.
+      ...(this.threads.get(threadId) === known ? { status: threadStatus(thread) } : {}),
+    });
+    if (!wasInside) call.instruct(ENTERED_THREAD);
+    // What it did while OpenAI switched may have been missed, so it is read again, unless it
+    // reports something itself first. A slow answer still counts, but the user does not wait for it.
+    const reported = () => this.threads.get(threadId) !== card || inside.message !== message;
+    const again = this.look(threadId).then((latest) => {
+      if (reported()) return;
+      message = inside.message = latest.message;
+      card = this.threads.upsert(threadId, { status: threadStatus(latest.thread) });
+    });
+    await beforeDeadline(again, Date.now() + REREAD_MS).catch(() => undefined);
+    const focus = this.focus();
+    if (intro && focus) {
+      // Not news to keep, should the call drop; and what the thread reported is already said.
+      const said = reported() ? { ...focus, message: null } : focus;
+      call.announce(`${intro} ${describeFocus(said)}`, "");
+    }
+    return focus;
+  }
+
+  /** A thread as it is now, with what it last said, or the question it waits on. */
+  private async look(threadId: string): Promise<{ thread: ThreadShell; message: string | null }> {
+    const { thread, items } = await this.threads.read(threadId);
+    const asked = thread.pendingQuestionRequestIds?.[0];
+    const question = asked ? await this.threads.question(threadId, asked) : null;
+    const last = speakable(lastAssistantText(items) ?? "", LAST_MESSAGE_CHARS);
+    return { thread, message: question ?? (last || null) };
+  }
+
+  /** Leaving tells, at once, what the other threads reported meanwhile. */
+  private async leaveThread(call: CallSession, intro: string | null): Promise<null> {
+    if (!this.inside) return null;
+    await call.setThread(null);
+    this.clearFocus();
+    call.instruct(LEFT_THREAD);
+    const said: string[] = [];
+    const held = this.store.state.inbox;
+    if (held.length) {
+      // Each gets its share, so a long one cannot push the others out.
+      const share = Math.max(160, Math.floor(HELD_CHARS / held.length));
+      said.push("Meanwhile, in other threads:");
+      for (const item of held) said.push(speakable(item.text, share));
+      this.clearInbox();
+    }
+    // Many do not fit in one announcement: the rest goes in the next. Should the call drop, only the
+    // news is worth keeping.
+    let opening = intro ? `${intro} ` : "";
+    let news = "";
+    const announce = () => {
+      if (opening || news) call.announce(`${opening}${news}`.trim(), news);
+      opening = news = "";
+    };
+    for (const part of said) {
+      if (opening.length + news.length + 1 + part.length > APPEND_CHARS) announce();
+      news += news ? ` ${part}` : part;
+    }
+    announce();
+    return null;
   }
 
   private relayCall(callId: string): CallSession {
@@ -895,7 +1100,7 @@ export class Gateway {
         answer(turnInput(await this.workspaceSummary("turn", deadline), history, transcript), {
           endpoint,
           config,
-          tools: backendTools(tools, policy, { endCall: false }),
+          tools: backendTools(tools, policy, { inCall: false }),
           runner,
           ...extras,
           deadline,

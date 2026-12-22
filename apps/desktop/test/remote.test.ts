@@ -33,11 +33,17 @@ it("pairs once, keeps the device token on the host origin, and serves UI assets 
     expect(await (await client.fetch(request("/"))).text()).toBe("bundled");
     expect((await client.fetch(request("/v1/admin/status"))).status).toBe(404);
     expect((await client.fetch(request("/v1/state"))).status).toBe(200);
+    expect((await client.fetch(request("/v1/calls/live_1/focus"))).status).toBe(200);
+    expect((await client.fetch(request("/v1/calls/live_1/other"))).status).toBe(404);
     writeFileSync(path, saved.replace("studio.example", "other.example"));
     expect(
       (await remoteClient(home, sealer, assets, send)!.fetch(request("/v1/state"))).status,
     ).toBe(401);
-    expect(requests).toEqual([origin + "/v1/pair", origin + "/v1/state"]);
+    expect(requests).toEqual([
+      origin + "/v1/pair",
+      origin + "/v1/state",
+      origin + "/v1/calls/live_1/focus",
+    ]);
     writeFileSync(path, JSON.stringify({ origin: "http://studio.example" }));
     expect(() => remoteClient(home, sealer, assets, send)).toThrow(/HTTPS/);
   } finally {

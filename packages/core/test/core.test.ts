@@ -126,6 +126,23 @@ describe("HarkApi", () => {
     await expect(api.turn({ text: "x" })).rejects.toMatchObject({ code: "no_speech", status: 422 });
   });
 
+  it("takes a call into a thread and back", async () => {
+    const calls: string[] = [];
+    const api = new HarkApi({
+      baseUrl: "http://gw",
+      fetchImpl: (async (url: string, init: RequestInit) => {
+        calls.push(`${init.method} ${url} ${init.body}`);
+        return new Response(null, { status: 204 });
+      }) as typeof fetch,
+    });
+    await api.focus("live_1", "t1");
+    await api.focus("live_1", null);
+    expect(calls).toEqual([
+      'PUT http://gw/v1/calls/live_1/focus {"threadId":"t1"}',
+      'PUT http://gw/v1/calls/live_1/focus {"threadId":null}',
+    ]);
+  });
+
   it("numbers relay frames as the contract does", () => {
     expect(RELAY_FRAME).toEqual({
       audio: 0x01,

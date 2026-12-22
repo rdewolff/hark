@@ -8,6 +8,7 @@ import { Logo } from "./components/Logo";
 import { Notices, Rich } from "./components/Notices";
 import { Orb } from "./components/Orb";
 import { PairScreen } from "./components/PairScreen";
+import { ThreadBar, ThreadMessage } from "./components/ThreadFocus";
 import { ThreadList } from "./components/ThreadList";
 import { Button } from "./components/ui/button";
 import { Kbd } from "./components/ui/kbd";
@@ -125,7 +126,10 @@ export function Workspace({
     app: Boolean(chrome),
   });
   const call = useBrowserCall(gateway, chrome || remoteOrigin ? desktop : null);
-  const { inCall, toggleMute, hangUp } = call;
+  const { inCall, toggleMute, hangUp, leaveThread } = call;
+  /** The thread this window's call is inside. */
+  const focus = (inCall && gateway.focus) || null;
+  const insideId = focus?.threadId;
   const covered = chrome?.covered ?? remoteSettingsOpen ?? false;
   const inApp = Boolean(chrome);
 
@@ -137,15 +141,28 @@ export function Workspace({
         event.target instanceof HTMLElement &&
         (event.target.isContentEditable ||
           ["INPUT", "TEXTAREA", "SELECT"].includes(event.target.tagName));
-      if (event.key === "Escape") void hangUp();
-      else if (event.key === " " && !typing && !(event.target instanceof HTMLButtonElement)) {
+      // Esc goes up one level: out of the thread first, then out of the call. Held down, it is
+      // still one press.
+      if (event.key === "Escape") {
+        if (!event.repeat) void (insideId ? leaveThread() : hangUp());
+      } else if (event.key === " " && !typing && !(event.target instanceof HTMLButtonElement)) {
         event.preventDefault();
         toggleMute();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [inCall, covered, toggleMute, hangUp]);
+  }, [inCall, covered, toggleMute, hangUp, insideId, leaveThread]);
+
+  // Entering or leaving replaces the list of threads: if the button just used went with it, the
+  // keyboard goes on from what took its place, not from the top of the page.
+  const place = useRef<HTMLElement>(null);
+  const wasInside = useRef(insideId);
+  useEffect(() => {
+    if (wasInside.current === insideId) return;
+    wasInside.current = insideId;
+    if (document.activeElement === document.body) place.current?.focus({ preventScroll: true });
+  }, [insideId]);
 
   // The app's window is never reloaded: after a sheet closes (the access level may have changed)
   // and after a call (minutes of voice), read the gateway's state again.
@@ -166,6 +183,10 @@ export function Workspace({
       : call.phase === "working" && gateway.toolActivity
         ? toolLabel(gateway.toolActivity)
         : PHASE_LABEL[call.phase];
+  const listening = call.phase === "listening" || call.phase === "standby";
+  /** Whom the call is with, once there is a choice. */
+  const scope =
+    !listening || gateway.focus === undefined ? null : focus ? "this thread only" : "all threads";
 
   return (
     <div className="flex min-h-full flex-col">
@@ -217,6 +238,15 @@ export function Workspace({
         )}
       </header>
 
+      {focus && (
+        <ThreadBar
+          ref={place}
+          focus={focus}
+          leaving={call.movingTo !== undefined}
+          onLeave={() => void leaveThread()}
+        />
+      )}
+
       <main className="flex-1">
         <div className="mx-auto flex w-full max-w-[46rem] flex-col gap-6 px-4 pt-6 pb-10 sm:px-5">
           <Notices notices={gateway.notices} onDismiss={gateway.dismiss} />
@@ -234,7 +264,7 @@ export function Workspace({
           )}
 
           <section aria-label="Voice call" className="flex flex-col items-center gap-3">
-            <Orb phase={call.phase} levels={call.levels} />
+            <Orb phase={call.phase} levels={call.levels} inside={focus !== null} />
             <div
               className={cn(
                 "flex items-center gap-2 text-sm text-muted-foreground",
@@ -255,6 +285,7 @@ export function Workspace({
                     )}
                   />
                   {phaseText}
+                  {scope && <span>· {scope}</span>}
                   {call.muted && <span className="text-destructive-foreground">· Muted</span>}
                 </>
               )}
@@ -317,7 +348,20 @@ export function Workspace({
             </section>
           )}
 
-          <ThreadList threads={gateway.threads} />
+          {focus ? (
+            <ThreadMessage focus={focus} waiting={gateway.inbox.length} />
+          ) : (
+            <ThreadList
+              ref={place}
+              threads={gateway.threads}
+              onEnter={
+                inCall && call.phase !== "connecting" && gateway.focus !== undefined
+                  ? (threadId) => void call.enterThread(threadId)
+                  : undefined
+              }
+              entering={call.movingTo}
+            />
+          )}
 
           <footer className="flex flex-wrap items-center justify-between gap-2 px-1 text-2xs text-muted-foreground">
             <span>
@@ -348,6 +392,7 @@ export function Workspace({
         <CallBar
           muted={call.muted}
           ending={call.ending}
+          inside={focus !== null}
           onMute={toggleMute}
           onHangUp={() => void hangUp()}
           onSend={(text) => void call.sendText(text)}

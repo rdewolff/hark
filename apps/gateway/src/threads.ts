@@ -25,12 +25,24 @@ export function cardStatus(status: unknown): CardStatus | null {
   }
 }
 
+/** Where a thread just read stands, what it waits on included. An idle one has done its work. */
+export function threadStatus(thread: ThreadShell): CardStatus {
+  if (thread.pendingQuestionRequestIds?.length) return "needs_input";
+  if (thread.pendingRequestCount) return "needs_approval";
+  return cardStatus(thread.status) ?? "completed";
+}
+
 export interface ThreadShell {
   threadId: string;
   projectId?: string | null;
   title?: string | null;
   link?: string | null;
   status?: string | null;
+  /** Set on a sub-agent's thread. */
+  parentThreadId?: string | null;
+  /** Questions and approvals it waits on, and which of them are questions. */
+  pendingRequestCount?: number;
+  pendingQuestionRequestIds?: string[];
 }
 
 export interface ThreadItem {
@@ -120,6 +132,23 @@ export class Threads {
       },
     );
     return { thread: result.thread, items: result.items ?? [] };
+  }
+
+  /** What a thread asks the user, options included, made fit to be spoken. */
+  async question(threadId: string, requestId: string): Promise<string | null> {
+    try {
+      const request = await this.t3().read<{
+        questions?: Array<{ question: string; options?: Array<{ label: string }> }>;
+      }>("t3_pending_request", { action: "read", threadId, requestId });
+      const parts = (request.questions ?? []).slice(0, 3).map((q) => {
+        const options = (q.options ?? []).map((option) => option.label).slice(0, 6);
+        return `${q.question.trim()}${options.length ? ` Options: ${options.join(", ")}.` : ""}`;
+      });
+      return parts.length ? speakable(parts.join(" "), 1_000) : null;
+    } catch (error) {
+      log.warn(`could not read the question in ${threadId}: ${(error as Error).message}`);
+      return null;
+    }
   }
 
   /** Fills in title, project and link from T3. */

@@ -10,14 +10,22 @@ export const MILESTONE_NAMES = [
   "pr.watch_wake",
 ] as const;
 
+/** What an update says to a user who is inside the thread it is about. */
+export interface ThreadNews {
+  threadId: string;
+  said: string;
+  /** The thread's newest message or question, when the update brings one. */
+  message?: string;
+}
+
 export interface MilestoneDeps {
   store: StateStore;
   threads: Threads;
   t3: () => T3Client;
   /** A function, so a config change takes effect without a restart. */
   announce: "mine" | "all" | (() => "mine" | "all");
-  /** Says it in the call, or keeps it for the next one. */
-  deliver: (text: string) => void;
+  /** Says it in the call, or keeps it for later: the next call, or when the user leaves a thread. */
+  deliver: (text: string, news: ThreadNews) => void;
   onAuthExpired: () => void;
   /** Overridable for tests. */
   backoff?: { baseMs: number; maxMs: number; authRetryMs: number };
@@ -128,6 +136,7 @@ export class Milestones {
         if (summary)
           this.deps.deliver(
             `Pull request update${watched ? ` for "${watched.title}"` : ""}: ${summary}`,
+            { threadId: m.threadId, said: `Pull request update: ${summary}` },
           );
         return;
       }
@@ -158,11 +167,24 @@ export class Milestones {
         }
         const project = card.project;
         const where = `Thread "${card.title}"${project ? ` in ${project}` : ""}`;
+        const message = said ? speakable(said) : undefined;
+        const last = message ? ` Its last message: ${message}` : "";
         const text =
           status === "interrupted"
             ? `${where} was stopped.`
-            : `${where} ${status === "completed" ? "completed" : "failed"}.${said ? ` Its last message: ${speakable(said)}` : ""}`;
-        this.deps.deliver(text);
+            : `${where} ${status === "completed" ? "completed" : "failed"}.${last}`;
+        this.deps.deliver(text, {
+          threadId: m.threadId,
+          said:
+            status === "interrupted"
+              ? "The thread was stopped."
+              : status === "failed"
+                ? `The thread failed.${last}`
+                : message
+                  ? `The thread says: ${message}`
+                  : "The thread is done. It left no message.",
+          ...(message ? { message } : {}),
+        });
         return;
       }
       case "thread.needs_input": {
@@ -173,13 +195,24 @@ export class Milestones {
           this.deps.threads.upsert(m.threadId, { status: "needs_approval" });
           this.deps.deliver(
             `${where} is waiting for an approval. It has to be approved in T3 Code.`,
+            {
+              threadId: m.threadId,
+              said: "The thread is waiting for an approval. It has to be approved in T3 Code.",
+            },
           );
           return;
         }
         this.deps.threads.upsert(m.threadId, { status: "needs_input" });
-        const question = m.requestId ? await this.question(m.threadId, m.requestId) : null;
+        const question = m.requestId
+          ? await this.deps.threads.question(m.threadId, m.requestId)
+          : null;
         this.deps.deliver(
           question ? `${where} asks: ${question}` : `${where} has a question for you.`,
+          {
+            threadId: m.threadId,
+            said: question ? `The thread asks: ${question}` : "The thread has a question for you.",
+            ...(question ? { message: question } : {}),
+          },
         );
         return;
       }
@@ -191,22 +224,6 @@ export class Milestones {
       }
       default:
         return;
-    }
-  }
-
-  private async question(threadId: string, requestId: string): Promise<string | null> {
-    try {
-      const request = await this.deps.t3().read<{
-        questions?: Array<{ question: string; options?: Array<{ label: string }> }>;
-      }>("t3_pending_request", { action: "read", threadId, requestId });
-      const parts = (request.questions ?? []).slice(0, 3).map((q) => {
-        const options = (q.options ?? []).map((option) => option.label).slice(0, 6);
-        return `${q.question.trim()}${options.length ? ` Options: ${options.join(", ")}.` : ""}`;
-      });
-      return parts.length ? speakable(parts.join(" "), 1_000) : null;
-    } catch (error) {
-      log.warn(`could not read the question in ${threadId}: ${(error as Error).message}`);
-      return null;
     }
   }
 }

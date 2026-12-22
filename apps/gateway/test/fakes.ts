@@ -111,12 +111,16 @@ export interface FakeOpenAI {
   /** Sends to the socket that connected last, sideband or primary. */
   emit: (event: Record<string, unknown>) => void;
   dropSocket: () => void;
+  /** Refuses every new sideband, so a dropped one is not replaced. */
+  stopAttach: boolean;
   createStatus: number;
   /** Status of `GET /v1/models/:id` for a good key. */
   modelStatus: number;
   /** Answers the client's SDP offer for real (the loopback call test); else a placeholder. */
   answer?: (offerSdp: string) => Promise<string>;
   autoClose: boolean;
+  /** Answers `session.update` with `session.updated`, as OpenAI does before it validates. */
+  autoUpdate: boolean;
   close: () => Promise<void>;
 }
 
@@ -146,6 +150,8 @@ export async function startFakeOpenAI(): Promise<FakeOpenAI> {
     createStatus: 201,
     modelStatus: 200,
     autoClose: true,
+    autoUpdate: true,
+    stopAttach: false,
     close: async () => {
       for (const client of wss.clients) client.terminate();
       wss.close();
@@ -269,7 +275,16 @@ export async function startFakeOpenAI(): Promise<FakeOpenAI> {
     response.writeHead(404).end();
   });
   const wss = new WebSocketServer({ noServer: true });
-  const closeOnRequest = (ws: WebSocket, event: Record<string, unknown>) => {
+  let updates = 0;
+  const answerCommand = (ws: WebSocket, event: Record<string, unknown>) => {
+    if (event.type === "session.update" && fake.autoUpdate)
+      ws.send(
+        JSON.stringify({
+          type: "session.updated",
+          event_id: `evt_updated_${++updates}`,
+          client_event_id: event.event_id,
+        }),
+      );
     if (event.type !== "session.close" || !fake.autoClose) return;
     ws.send(
       JSON.stringify({
@@ -329,12 +344,16 @@ export async function startFakeOpenAI(): Promise<FakeOpenAI> {
             }
             tcp.uncork();
           }
-          closeOnRequest(ws, event);
+          answerCommand(ws, event);
         });
       });
       return;
     }
-    if (!/^\/v1\/live\/sessions\/[^/]+\/attach$/.test(request.url ?? "") || !authorized) {
+    if (
+      !/^\/v1\/live\/sessions\/[^/]+\/attach$/.test(request.url ?? "") ||
+      !authorized ||
+      fake.stopAttach
+    ) {
       upgradeSocket.destroy();
       return;
     }
@@ -344,7 +363,7 @@ export async function startFakeOpenAI(): Promise<FakeOpenAI> {
       ws.on("message", (data) => {
         const event = JSON.parse(data.toString()) as Record<string, unknown>;
         fake.received.push(event);
-        closeOnRequest(ws, event);
+        answerCommand(ws, event);
       });
     });
   });

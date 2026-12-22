@@ -8,12 +8,15 @@ import { Kbd } from "./ui/kbd";
 export function CallBar({
   muted,
   ending,
+  inside,
   onMute,
   onHangUp,
   onSend,
 }: {
   muted: boolean;
   ending: boolean;
+  /** The call is inside a thread: what is typed is for it, and Esc leaves it. */
+  inside: boolean;
   onMute: () => void;
   onHangUp: () => void;
   onSend: (text: string) => void;
@@ -46,7 +49,7 @@ export function CallBar({
           <input
             value={text}
             onChange={(event) => setText(event.target.value)}
-            placeholder="Type instead of talking…"
+            placeholder={inside ? "Message this thread…" : "Type instead of talking…"}
             aria-label="Message"
             enterKeyHint="send"
             className="h-10 min-w-0 flex-1 bg-transparent ps-4 text-base outline-none placeholder:text-muted-foreground sm:h-9 sm:text-sm"
@@ -67,13 +70,13 @@ export function CallBar({
           onClick={onHangUp}
           disabled={ending}
           aria-label="Hang up"
-          title="Hang up (Esc)"
+          title={inside ? "Hang up" : "Hang up (Esc)"}
         >
           <PhoneOff />
         </Button>
       </div>
       <p className="hidden pb-2 text-center text-2xs text-muted-foreground sm:block">
-        <Kbd>Space</Kbd> mute · <Kbd>Esc</Kbd> hang up
+        <Kbd>Space</Kbd> mute · <Kbd>Esc</Kbd> {inside ? "leave thread" : "hang up"}
       </p>
     </div>
   );

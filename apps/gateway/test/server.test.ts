@@ -169,6 +169,15 @@ describe("routes", () => {
         })
       ).status,
     ).toBe(404);
+    const focus = async (id: string, body: unknown, headers: Record<string, string> = auth()) => {
+      const init = { method: "PUT", headers, body: JSON.stringify(body) };
+      return (await app.request(`/v1/calls/${id}/focus`, init)).status;
+    };
+    expect(await focus(callId, { threadId: null })).toBe(204);
+    expect(await focus(callId, {})).toBe(400);
+    expect(await focus(callId, { threadId: "" })).toBe(400);
+    expect(await focus("nope", { threadId: "t1" })).toBe(404);
+    expect(await focus(callId, { threadId: null }, {})).toBe(401);
     expect(
       (await app.request(`/v1/calls/${callId}`, { method: "DELETE", headers: auth() })).status,
     ).toBe(202);

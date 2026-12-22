@@ -1,4 +1,5 @@
 import { BASE_PROMPT_LIMIT } from "@hark/core/wire";
+import { aimAtThread, ENTER_THREAD, LEAVE_THREAD, THREAD_TOOLS, withoutTarget } from "./focus.ts";
 import type { Config } from "./state.ts";
 import { type McpCallResult, type McpTool, resultText, T3AuthError } from "./t3.ts";
 
@@ -139,14 +140,46 @@ export interface FunctionTool {
 
 export type BackendTool = FunctionTool | { type: "tool_search" };
 
+const END_CALL_TOOL: FunctionTool = {
+  type: "function",
+  name: END_CALL,
+  description:
+    "Hang up this voice call. Use it when the user wants to end the call, then say a very short goodbye.",
+  parameters: { type: "object", properties: {}, additionalProperties: false },
+  strict: false,
+};
+
+const ENTER_THREAD_TOOL: FunctionTool = {
+  type: "function",
+  name: ENTER_THREAD,
+  description:
+    "Take this call into one thread: from then on the user talks with that thread alone, until they leave it. Use it when the user wants to go into a thread, not to pass on one message.",
+  parameters: {
+    type: "object",
+    properties: { threadId: { type: "string" } },
+    required: ["threadId"],
+    additionalProperties: false,
+  },
+  strict: false,
+};
+
+const LEAVE_THREAD_TOOL: FunctionTool = {
+  type: "function",
+  name: LEAVE_THREAD,
+  description:
+    "Leave this thread and go back to all the user's threads. The call goes on. Use it when the user is done with this thread or wants something outside it.",
+  parameters: { type: "object", properties: {}, additionalProperties: false },
+  strict: false,
+};
+
 /**
- * T3's tools as Responses functions: names, descriptions and schemas unchanged. `endCall: false`
- * leaves out the hang-up function, for turns, which have no call.
+ * T3's tools as Responses functions: names, descriptions and schemas unchanged. `inCall: false`
+ * leaves out what acts on the call itself (hang up, enter a thread), for turns, which have none.
  */
 export function backendTools(
   tools: readonly McpTool[],
   policy: ToolPolicy,
-  options: { endCall?: boolean } = {},
+  options: { inCall?: boolean } = {},
 ): BackendTool[] {
   const out: BackendTool[] = [];
   let deferred = 0;
@@ -163,17 +196,27 @@ export function backendTools(
       ...(direct ? {} : { defer_loading: true as const }),
     });
   }
-  if (options.endCall ?? true)
-    out.push({
-      type: "function",
-      name: END_CALL,
-      description:
-        "Hang up this voice call. Use it when the user wants to end the call, then say a very short goodbye.",
-      parameters: { type: "object", properties: {}, additionalProperties: false },
-      strict: false,
-    });
+  if (options.inCall ?? true) out.push(ENTER_THREAD_TOOL, END_CALL_TOOL);
   if (deferred > 0) out.push({ type: "tool_search" });
   return out;
+}
+
+/** The backend's tools inside a thread (`focus.ts`): T3's own, without the choice of the thread. */
+export function threadTools(tools: readonly McpTool[], policy: ToolPolicy): BackendTool[] {
+  const own = tools.filter(
+    (tool) => THREAD_TOOLS.includes(tool.name) && !matchesName(policy.hidden, tool.name),
+  );
+  return [
+    ...own.map((tool) => ({
+      type: "function" as const,
+      name: tool.name,
+      description: `${tool.description ?? tool.title ?? tool.name}\nHere it always acts on the thread the call is inside.`,
+      parameters: withoutTarget(objectSchema(tool.inputSchema)),
+      strict: false as const,
+    })),
+    LEAVE_THREAD_TOOL,
+    END_CALL_TOOL,
+  ];
 }
 
 function objectSchema(schema: Record<string, unknown> | undefined): Record<string, unknown> {
@@ -397,6 +440,11 @@ export interface ToolRunnerDeps {
   gate: ConfirmGate;
   /** Hangs up the call. A turn has no call, so without it `end_call` is refused. */
   onEndCall?: () => void;
+  /**
+   * Takes the call into a thread, or back out (`null`), and returns what the backend is told.
+   * Refused in a turn, as above.
+   */
+  onMove?: (threadId: string | null) => Promise<string>;
   onActivity: (name: string, state: "running" | "done" | "failed") => void;
   onResult?: (name: string, args: Record<string, unknown>, result: McpCallResult) => void;
   onAuthExpired: () => void;
@@ -412,7 +460,13 @@ export class ToolRunner {
     this.deps = deps;
   }
 
-  async run(call: ToolCall): Promise<string> {
+  /** `inside`: the thread the call was in when the backend made this call, if it was in one. */
+  /** `inside` is the thread the request is for; `now`, the one the call is in at this moment. */
+  async run(
+    call: ToolCall,
+    inside: string | null = null,
+    now: string | null = inside,
+  ): Promise<string> {
     let args: Record<string, unknown>;
     try {
       const parsed = call.arguments.trim() ? JSON.parse(call.arguments) : {};
@@ -428,8 +482,33 @@ export class ToolRunner {
       this.deps.onEndCall();
       return "The call ends in a few seconds. Say a very short goodbye and nothing else.";
     }
+    // It asks to leave a thread the user has left for another: they stay in that one.
+    if (call.name === LEAVE_THREAD && inside !== null && now !== null && now !== inside)
+      return JSON.stringify({
+        left: true,
+        next: "The user already left that thread, and is in another one. Say nothing about it.",
+      });
+    if (call.name === ENTER_THREAD || call.name === LEAVE_THREAD) return this.move(call.name, args);
     if (matchesName(this.policy.hidden, call.name)) {
       return JSON.stringify({ error: `${call.name} is not available to voice.` });
+    }
+    // Back among all threads, what is left of a request from inside one may well be about others,
+    // as long as it says so.
+    const beyond =
+      inside !== null &&
+      now === null &&
+      (Boolean(args.threadId) || !THREAD_TOOLS.includes(call.name));
+    if (inside !== null && !beyond) {
+      const aimed = aimAtThread(call.name, args, inside);
+      if ("error" in aimed) return JSON.stringify(aimed);
+      args = aimed.args;
+    } else if (now !== null && THREAD_TOOLS.includes(call.name) && !args.threadId) {
+      // The user went into a thread while this request was under way. The tools the model now has
+      // do not say which thread, and it may have meant another one.
+      return JSON.stringify({
+        error:
+          "The call went into a thread after this request began, so nothing was done. Say so, and ask whether they want it in the thread they are in now.",
+      });
     }
 
     // A watch reply has no model history of the previous tool arguments. Reuse the
@@ -478,14 +557,33 @@ export class ToolRunner {
       if (!formatted.isError) this.deps.onResult?.(call.name, args, result);
       return formatted.output;
     } catch (error) {
-      this.deps.onActivity(call.name, "failed");
-      if (error instanceof T3AuthError) this.deps.onAuthExpired();
-      const message =
-        (error as Error).name === "TimeoutError"
-          ? "T3 Code did not answer within 30 seconds."
-          : (error as Error).message;
-      return JSON.stringify({ error: message });
+      return this.failed(call.name, error);
     }
+  }
+
+  private async move(name: string, args: Record<string, unknown>): Promise<string> {
+    if (!this.deps.onMove) return JSON.stringify({ error: "There is no call to move." });
+    const threadId = name === LEAVE_THREAD ? null : args.threadId;
+    if (threadId !== null && (typeof threadId !== "string" || !threadId))
+      return JSON.stringify({ error: "A threadId is required." });
+    this.deps.onActivity(name, "running");
+    try {
+      const output = await this.deps.onMove(threadId);
+      this.deps.onActivity(name, "done");
+      return output;
+    } catch (error) {
+      return this.failed(name, error);
+    }
+  }
+
+  private failed(name: string, error: unknown): string {
+    this.deps.onActivity(name, "failed");
+    if (error instanceof T3AuthError) this.deps.onAuthExpired();
+    const message =
+      (error as Error).name === "TimeoutError"
+        ? "T3 Code did not answer within 30 seconds."
+        : (error as Error).message;
+    return JSON.stringify({ error: message });
   }
 }
 

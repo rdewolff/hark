@@ -9,7 +9,7 @@ import {
   SETUP_NOTICES,
 } from "./api.ts";
 import { type Call, type CallPhase, type Rtc, startCall } from "./call.ts";
-import type { GatewaySnapshot, HubEvent, InboxItem, ThreadCard } from "./wire.ts";
+import type { GatewaySnapshot, HubEvent, InboxItem, ThreadCard, ThreadFocus } from "./wire.ts";
 
 /** React bindings shared by the web and mobile apps. Platform pieces are passed in. */
 
@@ -38,6 +38,8 @@ export function useGateway(api: HarkApi, options: GatewayOptions) {
   const [snapshot, setSnapshot] = useState<GatewaySnapshot | null>(null);
   const [threads, setThreads] = useState<ThreadCard[]>([]);
   const [inbox, setInbox] = useState<InboxItem[]>([]);
+  /** The thread the call is inside; `undefined` on a gateway that cannot enter one. */
+  const [focus, setFocus] = useState<ThreadFocus | null | undefined>(undefined);
   const [notices, setNotices] = useState<Notice[]>([]);
   const [connection, setConnection] = useState<Connection>("connecting");
   const [toolActivity, setToolActivity] = useState<string | null>(null);
@@ -71,6 +73,7 @@ export function useGateway(api: HarkApi, options: GatewayOptions) {
       setSnapshot(state);
       setThreads(state.threads);
       setInbox(state.inbox);
+      setFocus(state.focus);
       const reader = audienceFor(app, state);
       // The app's window shows setup instead of these.
       if (reader !== "app") {
@@ -90,6 +93,7 @@ export function useGateway(api: HarkApi, options: GatewayOptions) {
       (event) => {
         if (event.type === "threads") setThreads(event.threads);
         else if (event.type === "inbox") setInbox(event.inbox);
+        else if (event.type === "focus") setFocus(event.focus);
         else if (event.type === "notice")
           notify(event.level, describeNotice(event.code, audienceRef.current, event.text));
         else if (event.type === "tool")
@@ -121,6 +125,7 @@ export function useGateway(api: HarkApi, options: GatewayOptions) {
     snapshot,
     threads,
     inbox,
+    focus,
     notices,
     notify,
     dismiss,
@@ -294,6 +299,30 @@ export function useCall(gateway: GatewayState, rtc: Rtc, hooks: CallHooks = {}) 
     [notify],
   );
 
+  const moving = useRef(false);
+  /** The thread being entered, `null` while leaving one, `undefined` when neither. */
+  const [movingTo, setMovingTo] = useState<string | null | undefined>(undefined);
+  /** Goes into a thread, or back to all of them. `gateway.focus` changes once it is done. */
+  const move = useCallback(
+    async (threadId: string | null) => {
+      const call = callRef.current;
+      if (!call || moving.current) return;
+      moving.current = true;
+      setMovingTo(threadId);
+      try {
+        await api.focus(call.callId, threadId);
+      } catch (error) {
+        notify("error", describeError(error, audienceRef.current));
+      } finally {
+        moving.current = false;
+        setMovingTo(undefined);
+      }
+    },
+    [api, notify],
+  );
+  const enterThread = useCallback((threadId: string) => move(threadId), [move]);
+  const leaveThread = useCallback(() => move(null), [move]);
+
   const levels = useCallback(() => callRef.current?.levels() ?? { mic: 0, voice: 0 }, []);
   /** Ends the call without waiting, for page unload and app teardown. */
   const abandon = useCallback(() => {
@@ -311,6 +340,9 @@ export function useCall(gateway: GatewayState, rtc: Rtc, hooks: CallHooks = {}) 
     hangUp,
     toggleMute,
     sendText,
+    enterThread,
+    leaveThread,
+    movingTo,
     levels,
     abandon,
   };
