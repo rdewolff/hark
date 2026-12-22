@@ -86,12 +86,24 @@ describe("helpers", () => {
       "pull_request_read",
       "ci_logs",
       "t3_thread_force_stop",
-    ].map((name) => ({ name, inputSchema: {} }));
+      "t3_thread_send",
+      "t3_pending_request",
+      "t3_queue",
+    ].map((name) => ({
+      name,
+      inputSchema: {},
+      ...(name.startsWith("t3_thread_") || name === "t3_pending_request" || name === "t3_queue"
+        ? { annotations: { readOnlyHint: false } }
+        : {}),
+    }));
     const names = (access: string) => voiceTools(tools, access).map((t) => t.name);
     expect(names("read-only")).toEqual([
       "hark_prompt_read",
       "hark_prompt_update",
       "t3_environment_links",
+      // T3 lets a read-only sign-in use the actions of these that read.
+      "t3_pending_request",
+      "t3_queue",
     ]);
     expect(names("auto")).toContain("t3_thread_force_stop");
     expect(names("full-access")).toContain("t3_mcp_server_update");
@@ -148,14 +160,10 @@ describe("helpers", () => {
 describe("ToolRunner", () => {
   function runner(overrides: Partial<ConstructorParameters<typeof ToolRunner>[1]> = {}) {
     let now = 1_000;
-    let voiceTurnAt = 0;
-    let userTurnAt = 0;
+    const gate = new CallGate(() => now);
     const deps = {
       callTool: vi.fn(async () => textResult({ deleted: true })),
-      gate: new CallGate(
-        (at: number) => voiceTurnAt > at && userTurnAt > voiceTurnAt,
-        () => now,
-      ),
+      gate,
       onEndCall: vi.fn(),
       onActivity: vi.fn(),
       onResult: vi.fn(),
@@ -167,12 +175,13 @@ describe("ToolRunner", () => {
       runner: new ToolRunner(policy, deps),
       /** The voice asks, then the user answers in a new turn. */
       speak: () => {
-        voiceTurnAt = ++now;
-        userTurnAt = ++now;
+        gate.turn("assistant");
+        gate.turn("user");
       },
       /** More user speech with no question in between, such as a late transcript. */
-      userOnly: () => (userTurnAt = ++now),
-      tick: () => ++now,
+      userOnly: () => gate.turn("user"),
+      voiceOnly: () => gate.turn("assistant"),
+      tick: (ms = 1) => (now += ms),
     };
   }
   const deleteCall = { callId: "c1", name: "t3_project_delete", arguments: '{"projectId":"p1"}' };
@@ -220,8 +229,7 @@ describe("ToolRunner", () => {
     speak();
     expect(await edit(draft)).toContain("confirmation_required");
     speak();
-    if (!(deps.gate instanceof CallGate)) throw new Error("Expected a live gate");
-    deps.gate.expireAnswered();
+    speak();
     expect(await edit({ confirm: true })).toContain("error");
     expect(deps.callTool).not.toHaveBeenCalled();
   });
@@ -231,6 +239,28 @@ describe("ToolRunner", () => {
     await r.run(deleteCall);
     userOnly();
     expect(JSON.parse(await r.run(deleteCall))).toHaveProperty("confirmation_required");
+    expect(deps.callTool).not.toHaveBeenCalled();
+  });
+
+  it("keeps a yes while the user goes on and while the voice acknowledges it", async () => {
+    const { runner: r, deps, speak, userOnly, voiceOnly } = runner();
+    await r.run(deleteCall);
+    speak(); // "Shall I delete it?" "Yes."
+    userOnly(); // a pause, then "go ahead"
+    voiceOnly(); // "Okay, doing that."
+    expect(await r.run(deleteCall)).toBe('{"deleted":true}');
+    expect(deps.callTool).toHaveBeenCalledOnce();
+  });
+
+  it("drops an answer once the conversation moves on, or after 30 seconds", async () => {
+    const { runner: r, deps, speak, tick } = runner();
+    await r.run(deleteCall);
+    speak(); // "Shall I delete it?" "No."
+    speak(); // "Okay." "What else is running?"
+    expect(await r.run(deleteCall)).toContain("confirmation_required");
+    speak();
+    tick(30_001);
+    expect(await r.run(deleteCall)).toContain("confirmation_required");
     expect(deps.callTool).not.toHaveBeenCalled();
   });
 
@@ -291,6 +321,15 @@ describe("ToolRunner", () => {
 });
 
 describe("TurnGate", () => {
+  it("lets a newer draft of the base prompt replace the one before in the same turn", () => {
+    const g = new TurnGate();
+    const turn = g.begin(undefined);
+    turn.refused('hark_prompt_update {"base":"First"}');
+    turn.refused('hark_prompt_update {"base":"Second"}');
+    g.delivered("t1", turn);
+    expect([...g.begin("t1").pending()]).toEqual(['hark_prompt_update {"base":"Second"}']);
+  });
+
   const key = "t3_project_delete {}";
   function gate() {
     let now = 0;

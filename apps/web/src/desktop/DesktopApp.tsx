@@ -9,10 +9,11 @@ import { Logo } from "../components/Logo";
 import { Button } from "../components/ui/button";
 import { BlockedScreen } from "./BlockedScreen";
 import { PairPhone } from "./PairPhone";
-import { GeneralSection, Settings } from "./Settings";
+import { GeneralSection, Settings, UpdateRow } from "./Settings";
 import { Sheet } from "./Sheet";
 
 import { Setup } from "./Setup";
+import { Section } from "./ui";
 import { useAdmin } from "./useAdmin";
 
 /** Whether setup must be shown: until it was completed once, then only for a lost requirement. */
@@ -187,6 +188,10 @@ function RemoteWorkspace({ bridge, origin }: { bridge: DesktopBridge; origin: st
             </p>
             {prefs && <GeneralSection bridge={bridge} prefs={prefs} onPrefs={setPrefs} remote />}
             <AudioDevices />
+            <Section title="Version and updates">
+              <p className="mb-2 text-sm">Hark {bridge.appVersion}</p>
+              <UpdateRow bridge={bridge} />
+            </Section>
           </div>
         </Sheet>
       )}

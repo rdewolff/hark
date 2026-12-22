@@ -173,8 +173,9 @@ async function start(): Promise<void> {
 
   const syncDock = () => {
     if (process.platform !== "darwin" || selfTest) return;
-    const visible = prefs.get().showInDock && window?.isVisible();
-    app.setActivationPolicy(visible ? "regular" : "accessory");
+    // A minimized window is not "visible", but it lives in the Dock: Hark must stay there with it.
+    const open = window?.isVisible() || window?.isMinimized();
+    app.setActivationPolicy(prefs.get().showInDock && open ? "regular" : "accessory");
   };
   window.on("show", syncDock);
   window.on("hide", syncDock);

@@ -246,7 +246,7 @@ The prompt applies to new calls and voice messages on every paired device. Any p
 
 ### Actions that need confirmation
 
-Hark asks before saving a voice edit or posting a public issue reply. By default, it also asks before force-stopping a run, editing MCP servers, deleting a project or scheduled task, or unlinking a machine.
+Hark asks before saving a voice edit of the base prompt, or sending a reply that a Jira Service Management customer will see. Other issue comments are posted without asking. By default, it also asks before force-stopping a run, editing MCP servers, deleting a project or scheduled task, or unlinking a machine.
 
 Some operations, such as inspecting CI logs, require an agent inside a T3 Code thread. Hark can offer to forward the request. You still approve permission requests in T3 Code using the link on the thread card.
 

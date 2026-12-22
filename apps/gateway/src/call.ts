@@ -139,12 +139,7 @@ export class CallSession {
   private readonly seen = new Set<string>();
   private readonly pending = new Map<string, PendingResponse>();
   private readonly outbox: Array<Record<string, unknown>> = [];
-  /** When the latest user turn and voice turn began, for the confirm gate. */
-  private readonly gate = new CallGate(
-    (at) => this.voiceTurnAt > at && this.userTurnAt > this.voiceTurnAt,
-  );
-  private userTurnAt = 0;
-  private voiceTurnAt = 0;
+  private readonly gate = new CallGate();
   private seconds = 0;
   private sessionStarted = false;
   private startedAtMs = Date.now();
@@ -173,11 +168,7 @@ export class CallSession {
     }
     this.turns = new TurnBuilder(
       (turn) => deps.onTurn(turn),
-      (role, at) => {
-        this.gate.expireAnswered();
-        if (role === "user") this.userTurnAt = at;
-        else this.voiceTurnAt = at;
-      },
+      (role) => this.gate.turn(role),
     );
     this.runner = new ToolRunner(deps.policy, {
       callTool: deps.callTool,
@@ -519,8 +510,7 @@ export class CallSession {
     if (this.closing || this.finalized) throw new Error("The call is ending.");
     const now = Date.now();
     this.turns.flush();
-    this.gate.expireAnswered();
-    this.userTurnAt = now;
+    this.gate.turn("user");
     this.deps.onTurn({ role: "user", text, at: new Date(now).toISOString() });
     this.send({
       type: "session.thinking.append",

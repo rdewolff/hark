@@ -193,7 +193,7 @@ export const ACCESS_OPTIONS = [
   {
     value: "read-only",
     label: "Read only",
-    detail: "Answer questions. Voice cannot change anything.",
+    detail: "Answer questions. Voice cannot change anything in T3 Code.",
   },
 ] as const;
 

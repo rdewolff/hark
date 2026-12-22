@@ -75,6 +75,12 @@ const promptTools: McpTool[] = [
   },
 ];
 
+/**
+ * Marked as writing because some of their actions do, but they also read, which a read-only sign-in
+ * may do. T3 refuses it the actions that write.
+ */
+const READS_TOO = ["t3_thread_read", "t3_pending_request", "t3_queue", "t3_workflow"];
+
 export function voiceTools(tools: McpTool[], access?: string | null): McpTool[] {
   return [
     ...promptTools,
@@ -87,7 +93,7 @@ export function voiceTools(tools: McpTool[], access?: string | null): McpTool[] 
         return false;
       if (
         access === "read-only" &&
-        name !== "t3_thread_read" &&
+        !READS_TOO.includes(name) &&
         (annotations?.readOnlyHint === false || name === "t3_thread_force_stop")
       )
         return false;
@@ -98,6 +104,8 @@ export function voiceTools(tools: McpTool[], access?: string | null): McpTool[] 
 }
 
 export const END_CALL = "end_call";
+/** How a proposed edit of the base prompt starts, as a confirm gate's key. */
+const PROMPT_EDIT = "hark_prompt_update ";
 export const OUTPUT_LIMIT = 8_000;
 
 export interface ToolPolicy {
@@ -253,24 +261,51 @@ export interface ConfirmGate {
   refused(key: string): void;
 }
 
+/** Only the latest draft of the base prompt can be confirmed: it replaces the one before. */
+function dropOlderDraft(
+  refused: { keys(): Iterable<string>; delete(key: string): unknown },
+  key: string,
+) {
+  if (!key.startsWith(PROMPT_EDIT)) return;
+  for (const previous of refused.keys())
+    if (previous.startsWith(PROMPT_EDIT)) refused.delete(previous);
+}
+
+interface Refusal {
+  at: number;
+  /** The voice took a turn since: the question was asked. */
+  asked: boolean;
+  /** When the user last spoke in answer to it. */
+  answeredAt: number | null;
+  /** The voice spoke after the answer, so the user's next turn is about something else. */
+  settled: boolean;
+}
+
 /**
  * The gate of a call. A refusal is answered when the voice spoke after it (asking) and the user then
  * began a new turn (answering). A late transcript of the request, or the model retrying, never counts.
+ * The answer holds while the user goes on ("yes", a pause, "go ahead") and while the voice
+ * acknowledges it, which it often does before the backend acts. It is gone at the user's next turn
+ * after that: an old "no" must not let the action through later.
  */
 export class CallGate implements ConfirmGate {
-  private readonly refusals = new Map<string, number>();
-  private readonly answeredSince: (at: number) => boolean;
+  private readonly refusals = new Map<string, Refusal>();
   private readonly now: () => number;
 
-  /** `answeredSince(at)`: the voice asked after `at` (ms), then the user took a new turn. */
-  constructor(answeredSince: (at: number) => boolean, now: () => number = Date.now) {
-    this.answeredSince = answeredSince;
+  constructor(now: () => number = Date.now) {
     this.now = now;
   }
 
-  // Once the user has answered, another turn must not revive an unanswered action.
-  expireAnswered() {
-    for (const [key, at] of this.refusals) if (this.answeredSince(at)) this.refusals.delete(key);
+  /** The user or the voice began a turn. */
+  turn(role: "user" | "assistant"): void {
+    for (const [key, refusal] of this.refusals) {
+      const answered = refusal.answeredAt !== null;
+      if (role === "assistant") {
+        if (answered) refusal.settled = true;
+        else refusal.asked = true;
+      } else if (refusal.settled) this.refusals.delete(key);
+      else if (refusal.asked) refusal.answeredAt = this.now();
+    }
   }
 
   pending() {
@@ -278,21 +313,22 @@ export class CallGate implements ConfirmGate {
   }
 
   confirmed(key: string): boolean {
-    const at = this.refusals.get(key);
-    if (at === undefined || this.now() - at > TURN_REFUSAL_TTL_MS || !this.answeredSince(at))
-      return false;
+    const refusal = this.refusals.get(key);
+    if (!refusal || refusal.answeredAt === null) return false;
+    if (refusal.answeredAt - refusal.at > TURN_REFUSAL_TTL_MS) return false;
+    if (this.now() - refusal.answeredAt > ANSWER_TTL_MS) return false;
     this.refusals.delete(key);
     return true;
   }
 
   refused(key: string): void {
-    // A revised prompt supersedes the previous proposal in this call.
-    if (key.startsWith("hark_prompt_update "))
-      for (const previous of this.refusals.keys())
-        if (previous.startsWith("hark_prompt_update ")) this.refusals.delete(previous);
-    this.refusals.set(key, this.now());
+    dropOlderDraft(this.refusals, key);
+    this.refusals.set(key, { at: this.now(), asked: false, answeredAt: null, settled: false });
   }
 }
+
+/** How long after the user's answer in a call the backend may act on it. */
+export const ANSWER_TTL_MS = 30_000;
 
 /** How long the question a turn's reply asked waits for the request that answers it. */
 export const TURN_REFUSAL_TTL_MS = 5 * 60_000;
@@ -351,6 +387,7 @@ export class TurnConfirm implements ConfirmGate {
   }
 
   refused(key: string): void {
+    dropOlderDraft(this.refusals, key);
     this.refusals.add(key);
   }
 }
@@ -399,13 +436,12 @@ export class ToolRunner {
     // exact proposal from this device's gate, never a regenerated approximation.
     const confirmingPrompt = call.name === "hark_prompt_update" && args.confirm === true;
     if (confirmingPrompt) {
-      const prefix = "hark_prompt_update ";
-      const pending = [...this.deps.gate.pending()].filter((key) => key.startsWith(prefix));
+      const pending = [...this.deps.gate.pending()].filter((key) => key.startsWith(PROMPT_EDIT));
       if (pending.length !== 1 || Object.keys(args).length !== 1)
         return JSON.stringify({
           error: "No unique pending prompt edit. Read the prompt and propose the change again.",
         });
-      args = JSON.parse(pending[0]!.slice(prefix.length));
+      args = JSON.parse(pending[0]!.slice(PROMPT_EDIT.length));
     }
 
     if (

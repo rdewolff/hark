@@ -650,7 +650,7 @@ Sources, all in-process: `boot` for `blocked`; `gateway.snapshot()` for `setup` 
 
 ### 6.5 Preferences, logging, self-test
 
-- `~/.hark/desktop.json` (mode 600): `{ version: 1, setupCompleted, launchAtLogin, shortcuts, window, closeNoticeShown }`. Start at login is `app.setLoginItemSettings({ openAtLogin, args: ["--hidden"] })`. `args` is honoured on Windows only, so a launch counts as hidden when `--hidden` is present or, on macOS, when `getLoginItemSettings().wasOpenedAtLogin` is true (S: Electron 45's typings; if a macOS version does not report it, the window simply shows at login; step 7 checks).
+- `~/.hark/desktop.json` (mode 600): `{ version: 1, setupCompleted, launchAtLogin, showInDock, shortcuts, window, closeNoticeShown }`. With `showInDock` (macOS, on by default), Hark is in the Dock while its window is open or minimized; without it, or once the window is closed, only in the menu bar. Start at login is `app.setLoginItemSettings({ openAtLogin, args: ["--hidden"] })`. `args` is honoured on Windows only, so a launch counts as hidden when `--hidden` is present or, on macOS, when `getLoginItemSettings().wasOpenedAtLogin` is true (S: Electron 45's typings; if a macOS version does not report it, the window simply shows at login; step 7 checks).
 - Log lines go to `~/.hark/hark.log` through `log.setSink`. When the file passes 1 MB it is renamed to `hark.log.1`, replacing the previous one. A packaged Windows app may have no stdout or stderr: nothing writes to them, and both get a no-op `error` listener (T3 Code does the same in `app/stdioErrors.ts`).
 - `Hark --self-test` boots the gateway on a temporary home and a free port, loads the page in a hidden window, and runs the spike's checks: `/v1/state` through the scheme, the first three stream events, and a loopback WebRTC call on the fake device. It prints one JSON object and exits 0 or 1. It turns on Chromium's fake-device switches for that run only. CI runs it against the packaged app, which Playwright cannot drive once the inspect fuse is off. `HARK_E2E=1` turns the same switches on for the Playwright tests and is ignored when `app.isPackaged`.
 
@@ -668,8 +668,11 @@ Sources, all in-process: `boot` for `blocked`; `gateway.snapshot()` for `setup` 
 | `~/.hark/state.json`                                   | Whoever runs the gateway | SPEC.md §5.6.                                                                                  |
 | `~/.hark/gateway.lock` (new, 600)                      | Whoever runs the gateway | §7.2.                                                                                          |
 | `~/.hark/desktop.json` (new, 600)                      | App                      | §6.5.                                                                                          |
+| `~/.hark/remote.json` (optional, 600)                  | App                      | `{ origin, code }`: this app is the window of another computer's gateway (below).              |
 | `~/.hark/hark.log`                                     | Whoever runs the gateway | Log.                                                                                           |
 | `~/Library/Application Support/Hark`, `%APPDATA%\Hark` | Electron                 | Chromium profile. On Windows also `Local State`, which holds the key `safeStorage` seals with. |
+
+With `remote.json`, the app runs no gateway of its own. It serves its page and forwards `state`, `events`, `inbox`, `turns` and `calls` to `origin`, which must be HTTPS, as a paired device. Redirects are refused and every other route answers 404, the admin routes included. The pairing code is used once; the token replaces it, sealed by the keychain and tied to the origin. T3 Code, OpenAI and paired devices are managed on the host.
 
 `~` is `os.homedir()`, so `%USERPROFILE%\.hark` on Windows. `HARK_HOME` moves the folder, as today. When `HARK_HOME` is set, the app also moves Electron's user-data folder to `<HARK_HOME>/desktop-profile`, before taking the single-instance lock. A second instance with its own home (tests, a spike, a second profile) then never collides with the real one.
 

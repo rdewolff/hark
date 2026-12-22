@@ -62,9 +62,12 @@ export function useGateway(api: HarkApi, options: GatewayOptions) {
     [],
   );
 
+  /** The last read of the state failed: it is read again once the event stream connects. */
+  const missed = useRef(false);
   const refresh = useCallback(async () => {
     try {
       const state = await api.state();
+      missed.current = false;
       setSnapshot(state);
       setThreads(state.threads);
       setInbox(state.inbox);
@@ -75,6 +78,7 @@ export function useGateway(api: HarkApi, options: GatewayOptions) {
         if (!state.voiceConfigured) notify("warning", SETUP_NOTICES.noKey[reader]);
       }
     } catch (error) {
+      missed.current = true;
       if (error instanceof HarkError && error.code === "unauthorized") onUnauthorized.current();
       else notify("error", describeError(error, audienceRef.current));
     }
@@ -93,8 +97,12 @@ export function useGateway(api: HarkApi, options: GatewayOptions) {
         for (const listener of listeners.current) listener(event);
       },
       (status) => {
-        if (status === "unauthorized") onUnauthorized.current();
-        else setConnection(status);
+        if (status === "unauthorized") {
+          onUnauthorized.current();
+          return;
+        }
+        setConnection(status);
+        if (status === "connected" && missed.current) void refresh();
       },
     );
     return stop;

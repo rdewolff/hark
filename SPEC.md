@@ -190,7 +190,7 @@ One Node process. No database: one JSON state file. The v1 target was 1,200 line
   }, // §5.9
   "announce": "mine", // "mine": threads started or messaged by voice. "all": every top-level thread
   "limits": { "maxCallMinutes": 60, "standbyCloseMinutes": 10 },
-  "instructions": { "live": null, "backend": null }, // text appended to the built-in prompts
+  "instructions": { "base": null, "live": null, "backend": null }, // text appended to the built-in prompts; "base" goes to all of them and is edited from the apps or by voice
   "tools": { "direct": [], "hidden": [], "confirm": [] }, // each replaces the default list in §5.4 when non-empty
 }
 ```
@@ -251,18 +251,18 @@ At each call start the gateway calls `tools/list` on T3 and maps every tool to a
 { type: "function", name, description, parameters: inputSchema, strict: false, defer_loading: !direct.has(name) }
 ```
 
-plus `{ type: "tool_search" }` and one local function, `end_call`. Names, descriptions and schemas are T3's, unedited. A tool T3 adds later appears as a deferred tool without a Hark release.
+plus `{ type: "tool_search" }` and three local functions: `end_call`, `hark_prompt_read` and `hark_prompt_update` (§5.8, base prompt). Names, descriptions and schemas are T3's, unedited. Tools that only work for an agent inside a thread (`pull_request_*`, `ci_logs`, `ci_rerun`), and those the sign-in's access level cannot use, are left out. A tool T3 adds later appears as a deferred tool without a Hark release.
 
 Default lists:
 
 - **direct** (loaded up front): `t3_project_list`, `t3_thread_list`, `t3_thread_search`, `t3_thread_read`, `t3_thread_launch`, `t3_thread_send`, `t3_thread_interrupt`, `t3_queue`, `t3_pending_request`, `t3_thread_configure`, `orchestrator_capabilities`.
 - **hidden** (never offered; exact names or `prefix*`): `delegate_task`, `task_status`, `task_cancel`, `create_threads`, `request_secret`, `t3_background_wait`, `t3_submit_output`, `t3_thread_wait`, `t3_worktree_handoff`, `t3_feedback`, `html_*`, `preview_*`, `t3_preview_*`, `device_*`, `t3_attachment_*`, `t3_thread_send_attachments`. These either refuse outside callers or block for minutes.
-- **confirm** (`tool`, or `tool:action` to match `arguments.action`): `t3_project_delete`, `pull_request_merge`, `delete_scheduled_task`, `t3_environment_unlink`. Only actions that cannot be undone belong here; archiving a thread, for example, has `unarchive`.
+- **confirm** (`tool`, or `tool:action` to match `arguments.action`): `t3_thread_force_stop`, `t3_mcp_server_update`, `t3_project_delete`, `pull_request_merge`, `delete_scheduled_task`, `t3_environment_unlink`. Only actions that cannot be undone belong here; archiving a thread, for example, has `unarchive`.
 
 Execution of one call:
 
 1. `end_call`: return `"The call ends in a few seconds. Say a very short goodbye."` and close the session 4.5 s later.
-2. Confirm gate, if the tool is on the confirm list. The call runs only when an identical call (same name, same canonical-JSON arguments) was refused earlier in this call, the voice then spoke (asking), **and** the user then began a new turn (answering). A late transcript of the original request, or the model retrying, never counts. Otherwise return `{"confirmation_required": "<Tool title>: <one-line summary of arguments>. Ask the user to confirm."}` and record the refusal. The model cannot satisfy this gate by itself; the user has to speak.
+2. Confirm gate, if the tool is on the confirm list, is `hark_prompt_update`, or is a public `comment_on_issue`. The call runs only when an identical call (same name, same canonical-JSON arguments) was refused earlier in this call, the voice then spoke (asking), **and** the user then began a new turn (answering). A late transcript of the original request, or the model retrying, never counts. The answer holds for 30 s, while the user goes on and while the voice acknowledges it; the user's next turn after that drops it, so an old "no" never lets the call through. Otherwise return `{"confirmation_required": "<Tool title>: <one-line summary of arguments>. Ask the user to confirm."}` and record the refusal. The model cannot satisfy this gate by itself; the user has to speak.
 3. `tools/call` on T3. Timeout 30 s.
 4. Output: `structuredContent` as JSON when present, else the joined text content; `isError` becomes `{"error": "<text>"}`. Cut at 8,000 characters and append `…[truncated]`.
 5. If the tool was `t3_thread_launch` or `t3_thread_send` and succeeded, add the thread id to the watch set (§5.5).
@@ -337,6 +337,8 @@ All routes except `/v1/pair` and static files require `Authorization: Bearer <de
 | Route                      | Request → Response                                                                                                                                                                                                                                                                                  |
 | -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `POST /v1/pair`            | `{ code, device }` → `200 { token }`. Wrong or expired code → 401. After 20 wrong codes in a minute, 429 (a code that works is never blocked).                                                                                                                                                      |
+| `GET /v1/base-prompt`      | → `{ base, revision }`. `base` is `config.instructions.base`, `""` when unset.                                                                                                                                                                                                                      |
+| `PUT /v1/base-prompt`      | `{ base, revision }` → the same, saved. At most 4,000 characters. A `revision` other than the current one, or a file edited on disk since → 409. Applies to the next call or turn.                                                                                                                  |
 | `GET /v1/state`            | → `{ environment, call, threads, inbox, minutesToday, version }`                                                                                                                                                                                                                                    |
 | `POST /v1/calls`           | `{ sdp }` → `201 { callId, sdp }`; a relay call, `{ transport: "relay", audio: { format: "pcm16", rate: 16000 } }` → `201 { callId, audio }` (§5.10). Failures → `{ error: { code, message } }` with `code` in `openai_auth`, `openai_quota`, `live_rejected`, `t3_unreachable`, `t3_auth_expired`. |
 | `POST /v1/calls/:id/text`  | `{ text }` → 202. Sends `response.item.create` (user message) then `response.create`.                                                                                                                                                                                                               |
@@ -439,7 +441,7 @@ Read-only grants work for questions and fail for actions with T3's own `capabili
 
 ## 7. Prompts
 
-They are built in (`prompts.ts`). `config.instructions` appends to them: `live` to the voice's, `backend` to both backend prompts. `{{name}}` defaults to "Hark".
+They are built in (`prompts.ts`). `config.instructions` appends to them: `base` to all three, then `live` to the voice's and `backend` to both backend prompts. `{{name}}` defaults to "Hark".
 
 ### 7.1 Voice (`session.instructions`)
 

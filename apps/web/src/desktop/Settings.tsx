@@ -530,7 +530,7 @@ export function GeneralSection({
   );
 }
 
-function UpdateRow({ bridge }: { bridge: DesktopBridge }) {
+export function UpdateRow({ bridge }: { bridge: DesktopBridge }) {
   const [state, setState] = useState<UpdateState | null>(null);
   useEffect(() => {
     void bridge.updates.get().then(setState);

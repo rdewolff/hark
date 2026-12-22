@@ -222,6 +222,37 @@ describe("function calls", () => {
     expect(received("response.item.create")).toHaveLength(1);
   });
 
+  it("acts on a yes the voice acknowledged before the backend called again", async () => {
+    await startedCall();
+    t3.handlers.t3_project_delete = () => textResult({ deleted: true });
+    let n = 0;
+    const say = (role: "input" | "output", delta: string) =>
+      openai.emit({ type: `session.${role}_transcript.delta`, event_id: `t${++n}`, delta });
+    const ask = (callId: string) => {
+      for (const event of [
+        {
+          type: "response.output_item.done",
+          item: {
+            type: "function_call",
+            call_id: callId,
+            name: "t3_project_delete",
+            arguments: '{"projectId":"p1"}',
+          },
+        },
+        { type: "response.completed" },
+      ])
+        openai.emit({ type: "response.event", event_id: `r${++n}`, delegation_id: callId, event });
+    };
+    say("input", "Delete the Website project");
+    ask("c1");
+    await waitFor(() => received("response.create").length === 1);
+    say("output", "Delete Website for good?");
+    say("input", "Yes");
+    say("output", "Okay.");
+    ask("c2");
+    await waitFor(() => callsTo("t3_project_delete").length === 1);
+  });
+
   it("watches threads the voice launches", async () => {
     await startedCall();
     t3.handlers.t3_thread_launch = () =>
