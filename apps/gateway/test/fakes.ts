@@ -111,6 +111,8 @@ export interface FakeOpenAI {
   /** Sends to the socket that connected last, sideband or primary. */
   emit: (event: Record<string, unknown>) => void;
   dropSocket: () => void;
+  /** Refuses every new sideband, so a dropped one is not replaced. */
+  stopAttach: boolean;
   createStatus: number;
   /** Status of `GET /v1/models/:id` for a good key. */
   modelStatus: number;
@@ -149,6 +151,7 @@ export async function startFakeOpenAI(): Promise<FakeOpenAI> {
     modelStatus: 200,
     autoClose: true,
     autoUpdate: true,
+    stopAttach: false,
     close: async () => {
       for (const client of wss.clients) client.terminate();
       wss.close();
@@ -346,7 +349,11 @@ export async function startFakeOpenAI(): Promise<FakeOpenAI> {
       });
       return;
     }
-    if (!/^\/v1\/live\/sessions\/[^/]+\/attach$/.test(request.url ?? "") || !authorized) {
+    if (
+      !/^\/v1\/live\/sessions\/[^/]+\/attach$/.test(request.url ?? "") ||
+      !authorized ||
+      fake.stopAttach
+    ) {
       upgradeSocket.destroy();
       return;
     }

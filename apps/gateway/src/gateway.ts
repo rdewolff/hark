@@ -12,7 +12,7 @@ import type {
 import { describeNotice } from "@hark/core/messages";
 
 import { answer, beforeDeadline, turnInput } from "./brain.ts";
-import { CallSession, type CallDeps, type LiveInputMessage } from "./call.ts";
+import { APPEND_CHARS, CallSession, type CallDeps, type LiveInputMessage } from "./call.ts";
 import { describeFocus, enteredResult, leftResult } from "./focus.ts";
 import { Hub } from "./hub.ts";
 import { type LiveEndpoint, LiveError, safetyIdentifier } from "./live.ts";
@@ -44,7 +44,13 @@ import {
   signedInLocally,
   type T3Target,
 } from "./t3-locate.ts";
-import { lastAssistantText, speakable, Threads, threadStatus } from "./threads.ts";
+import {
+  lastAssistantText,
+  speakable,
+  Threads,
+  type ThreadShell,
+  threadStatus,
+} from "./threads.ts";
 import {
   voiceTools,
   backendTools,
@@ -148,7 +154,7 @@ export const TURN_TIMING = {
 
 /** How much of a thread's last message is said and shown when the call enters it. */
 const LAST_MESSAGE_CHARS = 600;
-/** Everything other threads reported meanwhile, said at once when the user leaves a thread. */
+/** What other threads reported meanwhile, shared between them when the user leaves a thread. */
 const HELD_CHARS = 1_400;
 const SEED_TURNS = 20;
 const SEED_SUMMARY_CHARS = 1_500;
@@ -495,7 +501,7 @@ export class Gateway {
         return;
       }
       if (news?.threadId === this.inside.threadId) {
-        call.announce(news.said);
+        call.announce(news.said, text);
         if (news.message) {
           this.inside.message = news.message;
           this.emitFocus();
@@ -872,7 +878,7 @@ export class Gateway {
     threadId: string,
     intro: string | null,
   ): Promise<ThreadFocus | null> {
-    const { thread, items } = await this.threads.read(threadId);
+    const { thread, message } = await this.look(threadId);
     if (thread.parentThreadId)
       throw new GatewayError(
         "bad_request",
@@ -880,24 +886,39 @@ export class Gateway {
         400,
       );
     const project = await this.threads.projectName(thread.projectId);
-    const asked = thread.pendingQuestionRequestIds?.[0];
-    const question = asked ? await this.threads.question(threadId, asked) : null;
-    const last = speakable(lastAssistantText(items) ?? "", LAST_MESSAGE_CHARS);
     await call.setThread(threadId);
-    // Nothing waits from here on: what arrives next finds the call inside.
+    // From here on, what the thread reports finds the call inside, and a card to report it on.
     const wasInside = this.inside !== undefined;
-    this.inside = { threadId, message: question ?? (last || null) };
-    // Having a card, the thread is watched: its answers are announced.
-    this.threads.upsert(threadId, {
+    const inside = { threadId, message };
+    this.inside = inside;
+    const card = this.threads.upsert(threadId, {
       ...(thread.title ? { title: thread.title } : {}),
       project,
       link: thread.link ?? null,
       status: threadStatus(thread),
     });
     if (!wasInside) call.instruct(ENTERED_THREAD);
+    // What it did while OpenAI switched was missed, so it is read again. Since then, its own
+    // reports are newer than this read, and already said.
+    const latest = await this.look(threadId).catch(() => null);
+    const reported = this.threads.get(threadId) !== card || inside.message !== message;
+    if (latest && !reported) {
+      inside.message = latest.message;
+      this.threads.upsert(threadId, { status: threadStatus(latest.thread) });
+    }
     const focus = this.focus();
-    if (intro && focus) call.announce(`${intro} ${describeFocus(focus)}`);
+    if (intro && focus)
+      call.announce(`${intro} ${describeFocus(reported ? { ...focus, message: null } : focus)}`);
     return focus;
+  }
+
+  /** A thread as it is now, with what it last said, or the question it waits on. */
+  private async look(threadId: string): Promise<{ thread: ThreadShell; message: string | null }> {
+    const { thread, items } = await this.threads.read(threadId);
+    const asked = thread.pendingQuestionRequestIds?.[0];
+    const question = asked ? await this.threads.question(threadId, asked) : null;
+    const last = speakable(lastAssistantText(items) ?? "", LAST_MESSAGE_CHARS);
+    return { thread, message: question ?? (last || null) };
   }
 
   /** Leaving tells, at once, what the other threads reported meanwhile. */
@@ -911,11 +932,20 @@ export class Gateway {
     if (held.length) {
       // Each gets its share, so a long one cannot push the others out.
       const share = Math.max(160, Math.floor(HELD_CHARS / held.length));
-      const news = held.map((item) => speakable(item.text, share)).join(" ");
-      said.push(`Meanwhile, in other threads: ${news}`);
+      said.push("Meanwhile, in other threads:");
+      for (const item of held) said.push(speakable(item.text, share));
       this.clearInbox();
     }
-    if (said.length) call.announce(said.join(" "));
+    // Many do not fit in one announcement: the rest goes in the next.
+    let text = "";
+    for (const part of said) {
+      if (text && text.length + 1 + part.length > APPEND_CHARS) {
+        call.announce(text);
+        text = "";
+      }
+      text += text ? ` ${part}` : part;
+    }
+    if (text) call.announce(text);
     return null;
   }
 

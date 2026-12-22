@@ -141,9 +141,11 @@ export function Workspace({
         event.target instanceof HTMLElement &&
         (event.target.isContentEditable ||
           ["INPUT", "TEXTAREA", "SELECT"].includes(event.target.tagName));
-      // Esc goes up one level: out of the thread first, then out of the call.
-      if (event.key === "Escape") void (insideId ? leaveThread() : hangUp());
-      else if (event.key === " " && !typing && !(event.target instanceof HTMLButtonElement)) {
+      // Esc goes up one level: out of the thread first, then out of the call. Held down, it is
+      // still one press.
+      if (event.key === "Escape") {
+        if (!event.repeat) void (insideId ? leaveThread() : hangUp());
+      } else if (event.key === " " && !typing && !(event.target instanceof HTMLButtonElement)) {
         event.preventDefault();
         toggleMute();
       }

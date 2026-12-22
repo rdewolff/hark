@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import type { HubEvent } from "@hark/core/wire";
 
+import { ENTER_THREAD, LEAVE_THREAD } from "./focus.ts";
 import { createSession, type LiveEndpoint, type LiveEvent, LiveSocket } from "./live.ts";
 import { log } from "./log.ts";
 import { backendPrompt, livePrompt, threadPrompt } from "./prompts.ts";
@@ -76,9 +77,7 @@ export interface LiveInputMessage {
 }
 
 /** About 500 tokens, the documented limit for one context append. */
-const APPEND_CHARS = 1_600;
-/** Event ids of announcements worth keeping if they are never sent. */
-const ANNOUNCE_PREFIX = "hark_say_";
+export const APPEND_CHARS = 1_600;
 /** Event ids of the settings sent when the call enters or leaves a thread. */
 const MOVE_PREFIX = "hark_move_";
 
@@ -132,10 +131,20 @@ interface Move {
 
 interface PendingResponse {
   responseId: string | null;
-  /** The thread the call was inside when this response began: its calls act there, even if the
-   * call has moved on since. */
+  /** The thread the call was inside when the request began: its calls act there, even if the call
+   * has moved on since. */
   threadId: string | null;
+  /** This response itself took the call elsewhere: what is left of the request goes on there. */
+  moved: boolean;
   calls: Array<{ callId: string; output: Promise<string> }>;
+}
+
+/** A response the gateway asked for and that has not begun, with the thread it is for. */
+interface AskedResponse {
+  eventId: string;
+  /** The delegation it goes on with; `null` for a text typed in the app, which opens its own. */
+  delegationId: string | null;
+  threadId: string | null;
 }
 
 const FINISHED = new Set(["response.completed", "response.done", "response.incomplete"]);
@@ -158,7 +167,9 @@ export class CallSession {
   private readonly turns: TurnBuilder;
   private readonly seen = new Set<string>();
   private readonly pending = new Map<string, PendingResponse>();
-  private readonly outbox: Array<Record<string, unknown>> = [];
+  private readonly asked: AskedResponse[] = [];
+  /** Events waiting for a connection; `keep` is what is left to say if there never is one. */
+  private readonly outbox: Array<{ event: Record<string, unknown>; keep?: string }> = [];
   private readonly gate = new CallGate();
   /** The thread the call is inside, from the moment OpenAI runs the backend with its settings. */
   private threadId: string | null = null;
@@ -292,7 +303,7 @@ export class CallSession {
         this.control.close();
         return;
       }
-      for (const event of this.outbox.splice(0)) this.control.send(event);
+      for (const { event } of this.outbox.splice(0)) this.control.send(event);
     } catch (error) {
       if (attempt + 1 < this.timing.reattachAttempts && !this.finalized) {
         await new Promise((resolve) =>
@@ -328,9 +339,9 @@ export class CallSession {
     void this.attach(0);
   }
 
-  private send(event: Record<string, unknown>): void {
+  private send(event: Record<string, unknown>, keep?: string): void {
     if (this.control?.send(event)) return;
-    this.outbox.push(event);
+    this.outbox.push({ event, ...(keep ? { keep } : {}) });
   }
 
   private eventId(prefix: string): string {
@@ -391,7 +402,11 @@ export class CallSession {
         if (this.moving && event.client_event_id === this.moving.eventId) this.moving.taken();
         return;
       case "response.event":
-        this.handleBackend(String(event.delegation_id ?? ""), (event.event ?? {}) as LiveEvent);
+        this.handleBackend(
+          String(event.delegation_id ?? ""),
+          (event.event ?? {}) as LiveEvent,
+          event.client_event_id,
+        );
         return;
       case "error":
         this.handleError(event);
@@ -407,15 +422,30 @@ export class CallSession {
     }
   }
 
-  private handleBackend(delegationId: string, inner: LiveEvent): void {
+  /**
+   * A response begins. A request often takes several (find the thread, then write to it), and the
+   * user may enter or leave a thread in between: the ones that follow stay with the thread of the
+   * first. OpenAI names the command that asked for a response, or else its delegation.
+   */
+  private begin(delegationId: string, responseId: string | null, askedBy?: unknown) {
+    let at = this.asked.findIndex((asked) => asked.eventId === askedBy);
+    if (at < 0) at = this.asked.findIndex((asked) => asked.delegationId === delegationId);
+    const asked = at < 0 ? undefined : this.asked.splice(at, 1)[0];
+    const record: PendingResponse = {
+      responseId,
+      threadId: asked ? asked.threadId : this.threadId,
+      moved: false,
+      calls: [],
+    };
+    this.pending.set(delegationId, record);
+    return record;
+  }
+
+  private handleBackend(delegationId: string, inner: LiveEvent, askedBy?: unknown): void {
     switch (inner.type) {
       case "response.created": {
         const response = inner.response as { id?: string } | undefined;
-        this.pending.set(delegationId, {
-          responseId: response?.id ?? null,
-          threadId: this.threadId,
-          calls: [],
-        });
+        this.begin(delegationId, response?.id ?? null, askedBy);
         return;
       }
       case "response.output_item.done": {
@@ -423,18 +453,16 @@ export class CallSession {
           | { type?: string; call_id?: string; name?: string; arguments?: string }
           | undefined;
         if (item?.type !== "function_call" || !item.call_id || !item.name) return;
-        let record = this.pending.get(delegationId);
-        if (!record) {
-          record = { responseId: null, threadId: this.threadId, calls: [] };
-          this.pending.set(delegationId, record);
-        }
+        const record = this.pending.get(delegationId) ?? this.begin(delegationId, null, askedBy);
         if (record.calls.some((call) => call.callId === item.call_id)) return;
         log.debug(`call ${this.callId}: ${item.name}(${truncate(item.arguments ?? "", 200)})`);
+        if (item.name === ENTER_THREAD || item.name === LEAVE_THREAD) record.moved = true;
         record.calls.push({
           callId: item.call_id,
           output: this.runner.run(
             { callId: item.call_id, name: item.name, arguments: item.arguments ?? "{}" },
             record.threadId,
+            this.threadId,
           ),
         });
         return;
@@ -445,14 +473,19 @@ export class CallSession {
           this.pending.delete(delegationId);
           // Calls of a cancelled response may already have run: their results still go back, so
           // the backend knows, but the cancelled response is not resumed.
-          if (record?.calls.length) void this.answer(record, FINISHED.has(inner.type));
+          if (record?.calls.length)
+            void this.answer(delegationId, record, FINISHED.has(inner.type));
         }
         return;
     }
   }
 
   /** Every pending function result goes back, then one `response.create` resumes the backend. */
-  private async answer(record: PendingResponse, resume: boolean): Promise<void> {
+  private async answer(
+    delegationId: string,
+    record: PendingResponse,
+    resume: boolean,
+  ): Promise<void> {
     const outputs = await Promise.all(
       record.calls.map(async (call) => ({ callId: call.callId, output: await call.output })),
     );
@@ -464,7 +497,14 @@ export class CallSession {
         item: { type: "function_call_output", call_id: callId, output },
       });
     }
-    if (resume) this.send({ type: "response.create", event_id: this.eventId("cont") });
+    if (!resume) return;
+    this.askResponse("cont", delegationId, record.moved ? this.threadId : record.threadId);
+  }
+
+  private askResponse(prefix: string, delegationId: string | null, threadId: string | null): void {
+    const eventId = this.eventId(prefix);
+    this.asked.push({ eventId, delegationId, threadId });
+    this.send({ type: "response.create", event_id: eventId });
   }
 
   private handleError(event: LiveEvent): void {
@@ -474,6 +514,8 @@ export class CallSession {
       client_event_id?: string;
     };
     log.warn(`call ${this.callId}: ${error.code ?? "error"}: ${error.message ?? ""}`);
+    const refused = this.asked.findIndex((asked) => asked.eventId === error.client_event_id);
+    if (refused >= 0) this.asked.splice(refused, 1);
     if (this.moving && error.client_event_id === this.moving.eventId) {
       this.moving.failed(
         `OpenAI refused to switch the call: ${error.message ?? "no reason given"}`,
@@ -540,15 +582,21 @@ export class CallSession {
   // -------------------------------------------------------------------------
   // Commands from the gateway and the client
 
-  /** Something the voice should say: a thread finished, asked something, or failed. */
-  announce(text: string): void {
+  /**
+   * Something the voice should say: a thread finished, asked something, or failed. `keep` is how to
+   * put it in a later call, when it cannot be said in this one.
+   */
+  announce(text: string, keep = text): void {
     if (this.closing || this.finalized) return;
-    this.send({
-      type: "session.commentary.append",
-      event_id: this.eventId("say"),
-      delegation_id: null,
-      content: truncate(text, APPEND_CHARS),
-    });
+    this.send(
+      {
+        type: "session.commentary.append",
+        event_id: this.eventId("say"),
+        delegation_id: null,
+        content: truncate(text, APPEND_CHARS),
+      },
+      keep,
+    );
   }
 
   /** How the voice must behave from now on. Only words of Hark's own: never a thread's text. */
@@ -635,7 +683,7 @@ export class CallSession {
       event_id: this.eventId("text"),
       item: { type: "message", role: "user", content: [{ type: "input_text", text }] },
     });
-    this.send({ type: "response.create", event_id: this.eventId("run") });
+    this.askResponse("run", null, this.threadId);
   }
 
   /** A relay client's stream of frames, opening with the call's state; it replaces the one before. */
@@ -750,9 +798,7 @@ export class CallSession {
     this.turns.flush();
     this.control?.close();
     this.state = "closed";
-    const unsent = this.outbox
-      .filter((event) => String(event.event_id ?? "").startsWith(ANNOUNCE_PREFIX))
-      .map((event) => String(event.content));
+    const unsent = this.outbox.flatMap(({ keep }) => (keep ? [keep] : []));
     this.outbox.length = 0;
     const summary: CallSummary = {
       callId: this.callId,

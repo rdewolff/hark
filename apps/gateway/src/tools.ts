@@ -461,7 +461,12 @@ export class ToolRunner {
   }
 
   /** `inside`: the thread the call was in when the backend made this call, if it was in one. */
-  async run(call: ToolCall, inside: string | null = null): Promise<string> {
+  /** `inside` is the thread the request is for; `now`, the one the call is in at this moment. */
+  async run(
+    call: ToolCall,
+    inside: string | null = null,
+    now: string | null = inside,
+  ): Promise<string> {
     let args: Record<string, unknown>;
     try {
       const parsed = call.arguments.trim() ? JSON.parse(call.arguments) : {};
@@ -485,6 +490,13 @@ export class ToolRunner {
       const aimed = aimAtThread(call.name, args, inside);
       if ("error" in aimed) return JSON.stringify(aimed);
       args = aimed.args;
+    } else if (now !== null && THREAD_TOOLS.includes(call.name) && !args.threadId) {
+      // The user went into a thread while this request was under way. The tools the model now has
+      // do not say which thread, and it may have meant another one.
+      return JSON.stringify({
+        error:
+          "The call went into a thread after this request began, so nothing was done. Say so, and ask whether they want it in the thread they are in now.",
+      });
     }
 
     // A watch reply has no model history of the previous tool arguments. Reuse the

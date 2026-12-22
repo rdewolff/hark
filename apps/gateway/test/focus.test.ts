@@ -312,6 +312,136 @@ describe("a call inside a thread", () => {
     expect(sent()[0]!.args.threadId).toBe("t1");
   });
 
+  describe("a request that takes several steps", () => {
+    const step = async (count: number) => {
+      await waitFor(() => received("response.create").length === count);
+      return received("response.create")[count - 1]!.event_id as string;
+    };
+    beforeEach(() => {
+      t3.handlers.t3_pending_request = () => textResult({ requests: [] });
+      t3.handlers.t3_thread_search = () => textResult({ threads: [] });
+    });
+
+    it("stays with its thread when the user goes to another", async () => {
+      await gateway.focusCall(callId, "t1");
+      respond("d1", "t3_pending_request", { action: "list" });
+      await step(1);
+      await gateway.focusCall(callId, null);
+      await gateway.focusCall(callId, "t2");
+      respond("d1", "t3_thread_send", { message: "Yes, do it" });
+      // What the user asks next is for the thread they are in now.
+      respond("d2", "t3_thread_send", { message: "And you?" });
+      await waitFor(() => sent().length === 2);
+      expect(sent().map((call) => call.args)).toEqual([
+        { message: "Yes, do it", threadId: "t1" },
+        { message: "And you?", threadId: "t2" },
+      ]);
+      // The step after that one, too.
+      await step(3);
+      respond("d1", "t3_thread_send", { message: "Thanks" });
+      await waitFor(() => sent().length === 3);
+      expect(sent()[2]!.args.threadId).toBe("t1");
+    });
+
+    it("is followed by the command that asked for the step, when OpenAI gives no delegation", async () => {
+      await gateway.focusCall(callId, "t1");
+      respond("d1", "t3_pending_request", { action: "list" });
+      const asked = await step(1);
+      await gateway.focusCall(callId, "t2");
+      openai.emit({
+        type: "response.event",
+        event_id: "s1",
+        client_event_id: asked,
+        event: { type: "response.created", response: { id: "r_s1" } },
+      });
+      call("", "t3_thread_send", { message: "Yes, do it" });
+      await waitFor(() => sent().length === 1);
+      expect(sent()[0]!.args.threadId).toBe("t1");
+    });
+
+    it("does nothing in a thread entered meanwhile, unless it names one", async () => {
+      respond("d1", "t3_thread_search", { query: "dark mode" });
+      respond("d2", "t3_thread_search", { query: "dark mode" });
+      await step(2);
+      await gateway.focusCall(callId, "t1");
+      respond("d1", "t3_thread_send", { message: "Use the new palette" });
+      await waitFor(() => outputs().length === 3);
+      expect(outputs()[2].error).toContain("nothing was done");
+      expect(sent()).toEqual([]);
+      respond("d2", "t3_thread_send", { threadId: "t2", message: "Use the new palette" });
+      await waitFor(() => sent().length === 1);
+      expect(sent()[0]!.args.threadId).toBe("t2");
+    });
+
+    it("goes on in the thread it entered itself", async () => {
+      respond("d1", "t3_thread_search", { query: "login" });
+      await step(1);
+      respond("d1", "hark_enter_thread", { threadId: "t1" });
+      await step(2);
+      respond("d1", "t3_thread_send", { message: "Add a test" });
+      await waitFor(() => sent().length === 1);
+      expect(sent()[0]!.args.threadId).toBe("t1");
+    });
+
+    it("keeps a typed message in the thread it was typed in", async () => {
+      await gateway.focusCall(callId, "t1");
+      gateway.sendText(callId, "Yes, do it");
+      const asked = await step(1);
+      await gateway.focusCall(callId, "t2");
+      openai.emit({
+        type: "response.event",
+        event_id: "s1",
+        delegation_id: "d1",
+        client_event_id: asked,
+        event: { type: "response.created", response: { id: "r_s1" } },
+      });
+      call("d1", "t3_thread_send", { message: "Yes, do it" });
+      await waitFor(() => sent().length === 1);
+      expect(sent()[0]!.args.threadId).toBe("t1");
+    });
+  });
+
+  it("tells all the news that waited, however much there is", async () => {
+    for (let i = 1; i <= 14; i += 1)
+      threads[`n${i}`] = { title: `Job ${i}.`, status: "completed", last: "Done. ".repeat(80) };
+    await gateway.focusCall(callId, "t1");
+    for (let i = 1; i <= 14; i += 1) await settle(`n${i}`);
+    expect(gateway.store.state.inbox).toHaveLength(14);
+    const before = said().length;
+    await gateway.focusCall(callId, null);
+    await waitFor(() => said().length === before + 2);
+    const news = said().slice(before);
+    for (let i = 1; i <= 14; i += 1) expect(news.join(" ")).toContain(`"Job ${i}."`);
+    for (const text of news) expect(text.length).toBeLessThanOrEqual(1_600);
+    expect(gateway.store.state.inbox).toEqual([]);
+  });
+
+  it("sees what the thread did while the call was entering it", async () => {
+    threads.t1 = { title: "Fix the login bug", status: "running", last: "Looking." };
+    openai.autoUpdate = false;
+    const entering = gateway.focusCall(callId, "t1");
+    const move = await waitFor(() => received("session.update")[0]);
+    threads.t1 = { title: "Fix the login bug", status: "completed", last: "Fixed it." };
+    openai.emit({ type: "session.updated", event_id: "up1", client_event_id: move.event_id });
+    await entering;
+    expect(focus()).toMatchObject({ status: "completed", message: "Fixed it." });
+    expect(gateway.threads.hasRunning()).toBe(false);
+    await waitFor(() => said().length === 1);
+    expect(said()[0]).toContain("it is not working at the moment. Its last message: Fixed it.");
+  });
+
+  it("names the thread in news the call never got to say", async () => {
+    await gateway.focusCall(callId, "t1");
+    openai.stopAttach = true;
+    openai.dropSocket();
+    await sleep(20);
+    await settle("t1");
+    await waitFor(() => gateway.snapshot().call === null);
+    expect(gateway.store.state.inbox.map((item) => item.text)).toEqual([
+      'Thread "Fix the login bug" in Website completed. Its last message: Found it in auth.ts.',
+    ]);
+  });
+
   it("refuses what is outside the thread", async () => {
     await gateway.focusCall(callId, "t1");
     respond("d1", "t3_thread_send", { threadId: "t2", message: "Wrong place" });
