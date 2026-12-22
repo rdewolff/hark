@@ -75,6 +75,20 @@ async function startedCall() {
 }
 
 describe("starting a call", () => {
+  it("includes the saved base prompt in both parts of the next call", async () => {
+    gateway.setConfig(
+      ConfigSchema.parse({
+        ...gateway.config,
+        instructions: { base: "Prefer French.", live: "Speak slowly.", backend: "Use names." },
+      }),
+    );
+    await gateway.startCall("offer-sdp", "device-1");
+    const session = openai.sessions[0]!.body.session as Record<string, any>;
+    expect(session.instructions).toContain("Delegation policy:");
+    expect(session.instructions).toContain("Prefer French.\n\nSpeak slowly.");
+    expect(session.delegation.responses.instructions).toContain("Prefer French.\n\nUse names.");
+  });
+
   it("creates the session with T3's tools, the prompts and a workspace summary", async () => {
     const call = await gateway.startCall("offer-sdp", "device-1");
     expect(call.sdp).toBe("answer-for-live_1");
@@ -92,6 +106,8 @@ describe("starting a call", () => {
     );
     expect(names).toContain("t3_thread_launch");
     expect(names).toContain("end_call");
+    expect(names).toContain("hark_prompt_read");
+    expect(names).toContain("hark_prompt_update");
     expect(names).toContain("tool_search");
     expect(names).not.toContain("delegate_task");
     expect(session.input[0].role).toBe("developer");

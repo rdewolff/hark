@@ -171,20 +171,13 @@ export function LinkButton({ children, onClick }: { children: ReactNode; onClick
   );
 }
 
-export function Section({
-  title,
-  children,
-  id,
-}: {
-  title: string;
-  children: ReactNode;
-  id?: string;
-}) {
+export function Section({ title, children }: { title: string; children: ReactNode }) {
+  const heading = useId();
   return (
-    <section aria-labelledby={`${id ?? title}-heading`} className="border-b py-5 last:border-b-0">
-      <h2 id={`${id ?? title}-heading`} className="text-sm font-semibold">
+    <section aria-labelledby={heading} className="border-b py-4 last:border-b-0">
+      <h3 id={heading} className="text-sm font-semibold">
         {title}
-      </h2>
+      </h3>
       <div className="mt-2">{children}</div>
     </section>
   );

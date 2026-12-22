@@ -1,4 +1,5 @@
-import { randomBytes } from "node:crypto";
+import { BASE_PROMPT_LIMIT } from "@hark/core/wire";
+import { createHash, randomBytes } from "node:crypto";
 import type {
   GatewayHost,
   GatewaySnapshot,
@@ -18,6 +19,10 @@ import { Milestones } from "./milestones.ts";
 import { OpenAIError, speechVoice, synthesize, transcribe } from "./openai.ts";
 import { MAX_CHUNKS_AHEAD, RELAY_AUDIO, type RELAY_TIMING } from "./relay.ts";
 import {
+  configPath,
+  parseConfig,
+  readConfigFile,
+  writeFileAtomic,
   type Config,
   CredentialStore,
   type Device,
@@ -37,7 +42,7 @@ import {
   type T3Target,
 } from "./t3-locate.ts";
 import { Threads } from "./threads.ts";
-import { backendTools, toolPolicy, ToolRunner, truncate, TurnGate } from "./tools.ts";
+import { voiceTools, backendTools, toolPolicy, ToolRunner, truncate, TurnGate } from "./tools.ts";
 import type { McpTool } from "./t3.ts";
 
 export type GatewayErrorCode =
@@ -607,11 +612,52 @@ export class Gateway {
     return next;
   }
 
+  basePrompt() {
+    const base = this.config.instructions.base ?? "";
+    return { base, revision: createHash("sha256").update(base).digest("hex").slice(0, 16) };
+  }
+
+  saveBasePrompt(input: unknown) {
+    const { base, revision } = (input ?? {}) as Record<string, unknown>;
+    if (typeof base !== "string" || base.length > BASE_PROMPT_LIMIT || typeof revision !== "string")
+      throw new GatewayError(
+        "bad_request",
+        "Provide the current revision and up to 4000 characters.",
+        400,
+      );
+    if (revision !== this.basePrompt().revision)
+      throw new GatewayError(
+        "bad_request",
+        "The prompt changed. Read it again before saving.",
+        409,
+      );
+    const raw = readConfigFile(this.home);
+    const previous = parseConfig(raw).instructions;
+    const value = base.trim() || null;
+    raw.instructions = { ...(raw.instructions as object), base: value };
+    if (previous.base !== this.config.instructions.base)
+      throw new GatewayError("bad_request", "The prompt changed on disk. Reload the gateway.", 409);
+    writeFileAtomic(configPath(this.home), JSON.stringify(raw, null, 2) + "\n");
+    this.setConfig({ ...this.config, instructions: { ...this.config.instructions, base: value } });
+    return this.basePrompt();
+  }
+
+  private async callTool(tools: McpTool[], name: string, args: Record<string, unknown>) {
+    if (!tools.some((tool) => tool.name === name))
+      throw new Error("This tool is not available in this session.");
+    if (name === "hark_prompt_read") return { structuredContent: this.basePrompt() };
+    if (name === "hark_prompt_update") {
+      const { revision } = this.saveBasePrompt(args);
+      return { structuredContent: { saved: true, revision } };
+    }
+    return this.t3().callTool(name, args);
+  }
+
   /** T3's tools, or the error a client is given when T3 Code cannot provide them. */
   private async listTools(): Promise<McpTool[]> {
     try {
       if (!this.config.t3Origin) await this.targets();
-      return await this.t3().listTools();
+      return voiceTools(await this.t3().listTools(), this.credentials.read().t3?.access);
     } catch (error) {
       if (error instanceof T3AuthError)
         throw new GatewayError("t3_auth_expired", error.message, 503);
@@ -656,7 +702,7 @@ export class Gateway {
         ...(this.options.fetchImpl ? { fetchImpl: this.options.fetchImpl } : {}),
         ...(this.options.callTiming ? { timing: this.options.callTiming } : {}),
         ...(this.options.relayTiming ? { relayTiming: this.options.relayTiming } : {}),
-        callTool: (name, args) => this.t3().callTool(name, args),
+        callTool: (name, args) => this.callTool(tools, name, args),
         onState: (callId, state, detail) =>
           this.hub.emit({ type: "call", callId, state, ...detail }),
         onStarted: (started) => {
@@ -823,7 +869,7 @@ export class Gateway {
     let authLost = false;
     const cards: Array<Promise<unknown>> = [];
     const runner = new ToolRunner(policy, {
-      callTool: (name, args) => this.t3().callTool(name, args),
+      callTool: (name, args) => this.callTool(tools, name, args),
       gate: confirm,
       onActivity: (name, state) => this.hub.emit({ type: "tool", name, state }),
       onResult: (name, args, result) => {

@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { T3AuthError } from "../src/t3.ts";
 import {
+  voiceTools,
   backendTools,
   CallGate,
   canonicalArgs,
@@ -78,6 +79,28 @@ describe("backendTools", () => {
 });
 
 describe("helpers", () => {
+  it("filters tools that require a thread or elevated access", () => {
+    const tools = [
+      "t3_environment_links",
+      "t3_mcp_server_update",
+      "pull_request_read",
+      "ci_logs",
+      "t3_thread_force_stop",
+    ].map((name) => ({ name, inputSchema: {} }));
+    const names = (access: string) => voiceTools(tools, access).map((t) => t.name);
+    expect(names("read-only")).toEqual([
+      "hark_prompt_read",
+      "hark_prompt_update",
+      "t3_environment_links",
+    ]);
+    expect(names("auto")).toContain("t3_thread_force_stop");
+    expect(names("full-access")).toContain("t3_mcp_server_update");
+    expect(needsConfirmation([], "hark_prompt_update", {})).toBe(true);
+    expect(needsConfirmation([], "comment_on_issue", { audience: "public" })).toBe(true);
+    expect(needsConfirmation([], "comment_on_issue", { audience: "internal" })).toBe(false);
+    expect(needsConfirmation(policy.confirm, "t3_thread_force_stop", {})).toBe(true);
+  });
+
   it("matches prefixes and exact names", () => {
     expect(matchesName(["html_*", "exact"], "html_preview")).toBe(true);
     expect(matchesName(["html_*", "exact"], "exactly")).toBe(false);
@@ -167,6 +190,40 @@ describe("ToolRunner", () => {
     // The confirmation is used up.
     tick();
     expect(JSON.parse(await r.run(deleteCall))).toHaveProperty("confirmation_required");
+  });
+
+  it("saves only the latest prompt proposal once and never on a same-turn retry", async () => {
+    const { runner: r, deps, speak } = runner();
+    const edit = (args: object) =>
+      r.run({ name: "hark_prompt_update", callId: "p", arguments: JSON.stringify(args) });
+    expect(await edit({ confirm: true })).toContain("error");
+    await edit({ base: "First", revision: "a" });
+    await edit({ base: "Second", revision: "a" });
+    expect(await edit({ confirm: true })).toContain("confirmation_required");
+    expect(deps.callTool).not.toHaveBeenCalled();
+    speak();
+    await edit({ confirm: true });
+    expect(deps.callTool).toHaveBeenCalledWith("hark_prompt_update", {
+      base: "Second",
+      revision: "a",
+    });
+    expect(await edit({ confirm: true })).toContain("error");
+    expect(deps.callTool).toHaveBeenCalledOnce();
+  });
+
+  it("expires a prompt proposal after the first answer and disallows replaying the draft", async () => {
+    const { runner: r, deps, speak } = runner();
+    const edit = (args: object) =>
+      r.run({ name: "hark_prompt_update", callId: "p", arguments: JSON.stringify(args) });
+    const draft = { base: "French", revision: "a" };
+    await edit(draft);
+    speak();
+    expect(await edit(draft)).toContain("confirmation_required");
+    speak();
+    if (!(deps.gate instanceof CallGate)) throw new Error("Expected a live gate");
+    deps.gate.expireAnswered();
+    expect(await edit({ confirm: true })).toContain("error");
+    expect(deps.callTool).not.toHaveBeenCalled();
   });
 
   it("does not take a late transcript of the request as a yes", async () => {

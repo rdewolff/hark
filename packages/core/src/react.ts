@@ -206,8 +206,10 @@ export function useCall(gateway: GatewayState, rtc: Rtc, hooks: CallHooks = {}) 
     };
   }, []);
 
+  const starting = useRef(false);
   const start = useCallback(async () => {
-    if (callRef.current) return;
+    if (callRef.current || starting.current) return;
+    starting.current = true;
     setPhase("connecting");
     setCaptions([]);
     setMuted(false);
@@ -249,6 +251,8 @@ export function useCall(gateway: GatewayState, rtc: Rtc, hooks: CallHooks = {}) 
       setPhase("idle");
       end();
       notify("error", describeError(error, audienceRef.current));
+    } finally {
+      starting.current = false;
     }
   }, [api, rtc, notify]);
 

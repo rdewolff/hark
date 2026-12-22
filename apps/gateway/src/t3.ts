@@ -58,7 +58,9 @@ export interface Milestone {
   parentThreadId: string | null;
   isSubagentChild: boolean;
   runId?: string;
-  outcome?: "completed" | "failed" | "interrupted" | "cancelled";
+  outcome?: "completed" | "failed" | "interrupted" | "cancelled" | "updated" | "unknown";
+  summary?: string;
+  watchEnded?: boolean;
   requestId?: string;
   kind?: "user_input" | "approval";
   resolution?: string;

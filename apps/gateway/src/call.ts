@@ -78,9 +78,10 @@ export function sessionConfig(
   input: LiveInputMessage[],
   transport: CallTransport = "webrtc",
 ): Record<string, unknown> {
+  const { instructions } = config;
   return {
     model: config.live.model,
-    instructions: livePrompt("Hark", config.instructions.live),
+    instructions: livePrompt("Hark", instructions.base, instructions.live),
     audio:
       transport === "relay"
         ? {
@@ -99,7 +100,7 @@ export function sessionConfig(
       type: "responses",
       responses: {
         model: config.backend.model,
-        instructions: backendPrompt(config.instructions.backend),
+        instructions: backendPrompt(instructions.base, instructions.backend),
         reasoning: { effort: config.backend.reasoningEffort },
         tools,
         tool_choice: "auto",
@@ -139,6 +140,9 @@ export class CallSession {
   private readonly pending = new Map<string, PendingResponse>();
   private readonly outbox: Array<Record<string, unknown>> = [];
   /** When the latest user turn and voice turn began, for the confirm gate. */
+  private readonly gate = new CallGate(
+    (at) => this.voiceTurnAt > at && this.userTurnAt > this.voiceTurnAt,
+  );
   private userTurnAt = 0;
   private voiceTurnAt = 0;
   private seconds = 0;
@@ -170,6 +174,7 @@ export class CallSession {
     this.turns = new TurnBuilder(
       (turn) => deps.onTurn(turn),
       (role, at) => {
+        this.gate.expireAnswered();
         if (role === "user") this.userTurnAt = at;
         else this.voiceTurnAt = at;
       },
@@ -178,7 +183,7 @@ export class CallSession {
       callTool: deps.callTool,
       // A yes counts only as a new user turn after the voice asked: never the tail of the request
       // that was refused, and never the model retrying on its own.
-      gate: new CallGate((at) => this.voiceTurnAt > at && this.userTurnAt > this.voiceTurnAt),
+      gate: this.gate,
       onEndCall: () => this.later(this.timing.goodbyeMs, () => void this.close("ended_by_voice")),
       onActivity: deps.onToolActivity,
       onResult: deps.onToolResult,
@@ -514,6 +519,7 @@ export class CallSession {
     if (this.closing || this.finalized) throw new Error("The call is ending.");
     const now = Date.now();
     this.turns.flush();
+    this.gate.expireAnswered();
     this.userTurnAt = now;
     this.deps.onTurn({ role: "user", text, at: new Date(now).toISOString() });
     this.send({

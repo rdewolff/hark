@@ -67,10 +67,8 @@ struct CallWidgetView: View {
     if family == .accessoryCircular {
       ZStack {
         AccessoryWidgetBackground()
-        Ring(lineWidth: 0.09)
-          .padding(5)
-        Image(systemName: "phone.fill")
-          .font(.system(size: 17, weight: .semibold))
+        Mark()
+          .padding(6)
       }
       .accessibilityElement()
       .accessibilityLabel("Call Hark")
@@ -85,8 +83,8 @@ struct CallWidgetView: View {
         }
         Spacer(minLength: 8)
         HStack(spacing: 7) {
-          Image(systemName: "phone.fill")
-            .font(.system(size: 15, weight: .semibold))
+          Mark(monochrome: true)
+            .frame(width: 16, height: 16)
           Text("Call")
             .font(.system(size: 17, weight: .medium))
         }
@@ -123,32 +121,24 @@ struct CallWidgetView: View {
 
 /// The mark from docs/assets/logo.svg: a gradient ring around a light dot.
 private struct Mark: View {
-  var body: some View {
-    ZStack {
-      Ring(lineWidth: 4.8 / 41.8)
-      Circle()
-        .fill(Palette.foreground)
-        .scaleEffect(10.8 / 41.8)
-    }
-  }
-}
-
-/// `lineWidth` is a fraction of the ring's diameter.
-private struct Ring: View {
-  let lineWidth: CGFloat
+  var monochrome = false
 
   var body: some View {
     GeometryReader { box in
-      Circle()
-        .strokeBorder(
-          LinearGradient(
-            colors: [Palette.ringStart, Palette.primary],
-            startPoint: .topLeading,
-            endPoint: .bottomTrailing
-          ),
-          lineWidth: min(box.size.width, box.size.height) * lineWidth
-        )
-        .widgetAccentable()
+      let diameter = min(box.size.width, box.size.height)
+      let gradient = LinearGradient(colors: [Palette.ringStart, Palette.primary], startPoint: .topLeading, endPoint: .bottomTrailing)
+      ZStack {
+        Circle()
+          .strokeBorder(
+            monochrome ? AnyShapeStyle(Color.white) : AnyShapeStyle(gradient),
+            lineWidth: diameter * 4.8 / 41.8
+          )
+          .widgetAccentable()
+        Circle()
+          .fill(monochrome ? Color.white : Palette.foreground)
+          .frame(width: diameter * 10.8 / 41.8, height: diameter * 10.8 / 41.8)
+      }
+      .frame(width: box.size.width, height: box.size.height)
     }
   }
 }

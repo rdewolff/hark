@@ -41,7 +41,7 @@ describe("pairing a phone", () => {
     await page.getByRole("button", { name: "Pair a phone" }).click();
     const code = (await page.getByLabel("Pairing code").textContent())!.trim();
     expect(code).toMatch(/^[0-9A-Z]{4}-[0-9A-Z]{4}$/);
-    await page.getByAltText(/QR code for http:\/\/127\.0\.0\.1:\d+\/#pair=/).waitFor();
+    await page.getByAltText(/QR code for http:\/\/127\.0\.0\.1:\d+$/).waitFor();
 
     const paired = await fetch(`http://127.0.0.1:${home.port}/v1/pair`, {
       method: "POST",
@@ -66,6 +66,7 @@ describe("pairing a phone", () => {
     await page.keyboard.press("Escape");
     await page.getByRole("dialog", { name: "Pair a phone" }).waitFor({ state: "detached" });
     await page.getByRole("button", { name: "Settings" }).click();
+    await page.getByRole("button", { name: "Phone", exact: true }).click();
     await page.getByText("Safari on iOS").waitFor();
     await page.getByRole("button", { name: "Revoke" }).click();
     await page.getByText("None yet.").waitFor();

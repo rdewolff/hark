@@ -53,7 +53,7 @@ public enum Problem: Error, Equatable {
     case .gateway(let error): return Wording.describe(error, audience)
     case .phoneUnreachable:
       return "Can't reach your iPhone. Keep it nearby and open Hark on it, then try again."
-    case .notPaired: return "Open Hark on your iPhone and pair it."
+    case .notPaired: return "Pair Hark on your iPhone and allow voice in Settings → Privacy."
     case .versionMismatch:
       return "Hark on your iPhone and on this watch don't match. Update both, then try again."
     case .microphoneDenied:

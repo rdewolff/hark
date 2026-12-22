@@ -137,6 +137,10 @@ function script(...steps: Array<Array<Record<string, unknown>>>) {
 
 describe("a typed turn", () => {
   it("runs T3's tools until the model answers, then records the exchange", async () => {
+    gateway.setConfig({
+      ...gateway.config,
+      instructions: { base: "Keep answers brief.", live: null, backend: "Use thread names." },
+    });
     const threads = {
       threads: [{ threadId: "t1", title: "Fix the login bug", status: "running" }],
     };
@@ -167,6 +171,7 @@ describe("a typed turn", () => {
       parallel_tool_calls: true,
     });
     expect(first!.body.instructions).toContain("There is no live call");
+    expect(first!.body.instructions).toContain("Keep answers brief.\n\nUse thread names.");
     expect(first!.body.input[0].role).toBe("developer");
     expect(first!.body.input[0].content).toContain("context, not a request");
     expect(first!.body.input[0].content).toContain("Website");
@@ -198,6 +203,13 @@ describe("a typed turn", () => {
       voice: "marin",
       response_format: "mp3",
     });
+  });
+
+  it("refuses calls that were filtered out of this session", async () => {
+    script([functionCall("pull_request_list")], [message("Unavailable.")]);
+    await say("List pull requests.");
+    expect(callsTo("pull_request_list")).toEqual([]);
+    expect(outputsOf(openai.responses[1]!.body).call_pull_request_list).toContain("not available");
   });
 
   it("offers T3's tools without the hidden ones and without end_call", async () => {
@@ -553,6 +565,30 @@ describe("turns over time", () => {
 });
 
 describe("the confirm gate across turns", () => {
+  it("reads locally, confirms the exact prompt, then uses it in the next turn", async () => {
+    const current = gateway.basePrompt();
+    const update = functionCall("hark_prompt_update", {
+      revision: current.revision,
+      base: "En français.",
+    });
+    script([functionCall("hark_prompt_read")], [update], [message("Enregistrer ?")]);
+    const asked = (await (await say("Réponds toujours en français.")).json()) as TurnResult;
+    expect(JSON.parse(outputsOf(openai.responses[1]!.body).call_hark_prompt_read!)).toEqual(
+      current,
+    );
+    expect(outputsOf(openai.responses[2]!.body).call_hark_prompt_update).toContain(
+      "confirmation_required",
+    );
+    expect(gateway.basePrompt()).toEqual(current);
+    script([functionCall("hark_prompt_update", { confirm: true })], [message("Enregistré.")]);
+    await say("Oui", { answers: asked.turnId });
+    expect(gateway.basePrompt().base).toBe("En français.");
+    expect(callsTo("hark_prompt_update")).toHaveLength(0);
+    script([message("Bonjour.")]);
+    await say("Bonjour");
+    expect(openai.responses.at(-1)!.body.instructions).toContain("En français.");
+  });
+
   const deleteWebsite = functionCall("t3_project_delete", { projectId: "p1" });
   const ask = message("Delete the Website project? It can't be undone.");
 

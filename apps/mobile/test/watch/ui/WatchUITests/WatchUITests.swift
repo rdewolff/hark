@@ -183,7 +183,7 @@ final class WatchUITests: XCTestCase {
   /// Run after the host unpaired Hark on the iPhone.
   func test12Unpaired() throws {
     launch()
-    XCTAssertTrue(app.staticTexts["Open Hark on your iPhone and pair it."].waitForExistence(timeout: 30))
+    XCTAssertTrue(app.staticTexts["Pair Hark on your iPhone and allow voice in Settings → Privacy."].waitForExistence(timeout: 30))
     save("unpaired")
   }
 

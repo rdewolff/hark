@@ -151,6 +151,9 @@ export class Threads {
     args: Record<string, unknown>,
     result: McpCallResult,
   ): Promise<unknown> | undefined {
+    // The local event stream cannot settle remote runs. Never look up a remote
+    // id on this machine or leave a phantom running card in the local inbox.
+    if (args.environmentId) return undefined;
     const data = (result.structuredContent ?? {}) as Record<string, unknown>;
     const threadId =
       typeof data.threadId === "string"
@@ -159,6 +162,7 @@ export class Threads {
           ? args.threadId
           : null;
     if (!threadId) return undefined;
+    if (name === "watch_pull_request") return this.describe(threadId);
     if (name === "t3_thread_launch" || name === "t3_thread_send") {
       this.upsert(threadId, {
         status: cardStatus(data.status) ?? "running",
@@ -167,7 +171,10 @@ export class Threads {
       });
       return this.describe(threadId, cardStatus(data.status) ?? "running");
     }
-    if (name === "t3_thread_interrupt" && data.status !== "no_active_run")
+    if (
+      (name === "t3_thread_interrupt" || name === "t3_thread_force_stop") &&
+      data.status !== "no_active_run"
+    )
       this.selfInterrupts.set(threadId, Date.now());
     return undefined;
   }

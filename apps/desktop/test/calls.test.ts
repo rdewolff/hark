@@ -24,6 +24,17 @@ function fakeGateway() {
 }
 
 describe("CallTracker", () => {
+  it("keeps a remote call's original start time across reports", () => {
+    let now = 1000;
+    const calls = new CallTracker(() => now);
+    calls.report({ phase: "listening", muted: false });
+    now = 3000;
+    calls.report({ phase: "speaking", muted: false });
+    expect(calls.view().since).toBe(1000);
+    calls.report({ phase: "idle", muted: false });
+    calls.report({ phase: "listening", muted: false });
+    expect(calls.view().since).toBe(3000);
+  });
   it("follows the page's phase, and the hub when the page goes quiet", () => {
     let now = 1_000;
     const tracker = new CallTracker(() => now);

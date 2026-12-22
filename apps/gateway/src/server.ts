@@ -151,6 +151,11 @@ export function createApp(gateway: Gateway, options: AppOptions = {}): Hono<Env>
     return next();
   });
 
+  app.get("/v1/base-prompt", (c) => c.json(gateway.basePrompt()));
+  app.put("/v1/base-prompt", async (c) =>
+    c.json(gateway.saveBasePrompt(await c.req.json().catch(() => null))),
+  );
+
   app.get("/v1/state", (c) => c.json(gateway.snapshot()));
 
   app.post("/v1/calls", async (c) => {

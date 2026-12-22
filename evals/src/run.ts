@@ -8,6 +8,7 @@ import { backendPrompt, turnPrompt } from "../../apps/gateway/src/prompts.ts";
 import type { McpTool } from "../../apps/gateway/src/t3.ts";
 import {
   type BackendTool,
+  voiceTools,
   backendTools,
   DEFAULT_CONFIRM,
   DEFAULT_DIRECT,
@@ -17,7 +18,7 @@ import {
 import { CASES, type EvalCase, TURN_BACKGROUND } from "./cases.ts";
 
 const T3_TOOLS = JSON.parse(
-  readFileSync(new URL("../fixtures/t3-tools-0.1.13.json", import.meta.url), "utf8"),
+  readFileSync(new URL("../fixtures/t3-tools-0.1.16.json", import.meta.url), "utf8"),
 ) as McpTool[];
 const POLICY = {
   direct: new Set(DEFAULT_DIRECT),
@@ -26,8 +27,8 @@ const POLICY = {
 };
 /** What each mode offers the model: a turn has no call to hang up. */
 const TOOLS: Record<Mode, BackendTool[]> = {
-  call: backendTools(T3_TOOLS, POLICY),
-  turn: backendTools(T3_TOOLS, POLICY, { endCall: false }),
+  call: backendTools(voiceTools(T3_TOOLS, "auto"), POLICY),
+  turn: backendTools(voiceTools(T3_TOOLS, "auto"), POLICY, { endCall: false }),
 };
 const NAMES: Record<Mode, Set<string>> = {
   call: functionNames(TOOLS.call),

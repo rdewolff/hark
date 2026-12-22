@@ -1,3 +1,4 @@
+import { BASE_PROMPT_LIMIT } from "@hark/core/wire";
 import type { Config } from "./state.ts";
 import { type McpCallResult, type McpTool, resultText, T3AuthError } from "./t3.ts";
 
@@ -21,6 +22,8 @@ export const DEFAULT_DIRECT = [
  * files the voice cannot provide. Names ending in `*` are prefixes.
  */
 export const DEFAULT_HIDDEN = [
+  "t3_environment_link",
+  "t3_thread_handoff",
   "delegate_task",
   "task_status",
   "task_cancel",
@@ -41,11 +44,58 @@ export const DEFAULT_HIDDEN = [
 
 /** Run only after the user said yes out loud. `tool:action` matches `arguments.action`. */
 export const DEFAULT_CONFIRM = [
+  "t3_thread_force_stop",
+  "t3_mcp_server_update",
   "t3_project_delete",
   "pull_request_merge",
   "delete_scheduled_task",
   "t3_environment_unlink",
 ];
+
+/** Hark handles these locally. A server cannot replace their schemas. */
+const promptTools: McpTool[] = [
+  {
+    name: "hark_prompt_read",
+    description: "Read Hark's shared custom base prompt and revision. Empty means default.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "hark_prompt_update",
+    description:
+      "Replace Hark's shared base prompt for future calls and voice messages. Read first. Preserve unrelated preferences. Empty string resets it. After explicit approval, pass only confirm=true to apply the pending edit.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        base: { type: "string", maxLength: BASE_PROMPT_LIMIT },
+        revision: { type: "string" },
+        confirm: { type: "boolean" },
+      },
+      additionalProperties: false,
+    },
+  },
+];
+
+export function voiceTools(tools: McpTool[], access?: string | null): McpTool[] {
+  return [
+    ...promptTools,
+    ...tools.filter(({ name, annotations }) => {
+      if (name.startsWith("hark_")) return false;
+      if (
+        access !== "full-access" &&
+        ["t3_mcp_server_update", "t3_environment_unlink"].includes(name)
+      )
+        return false;
+      if (
+        access === "read-only" &&
+        name !== "t3_thread_read" &&
+        (annotations?.readOnlyHint === false || name === "t3_thread_force_stop")
+      )
+        return false;
+      // These T3 tools require an agent inside a thread, even with full access.
+      return !name.startsWith("pull_request_") && name !== "ci_logs" && name !== "ci_rerun";
+    }),
+  ];
+}
 
 export const END_CALL = "end_call";
 export const OUTPUT_LIMIT = 8_000;
@@ -145,6 +195,8 @@ export function needsConfirmation(
   name: string,
   args: Record<string, unknown>,
 ): boolean {
+  if (name === "hark_prompt_update" || (name === "comment_on_issue" && args.audience === "public"))
+    return true;
   return confirm.some((entry) => {
     const [tool, action] = entry.split(":");
     if (tool !== name) return false;
@@ -194,6 +246,7 @@ export interface ToolCall {
  * call runs only after the user has been asked and has answered.
  */
 export interface ConfirmGate {
+  pending(): Iterable<string>;
   /** True once for a call that was refused and then answered by the user; the answer is used up. */
   confirmed(key: string): boolean;
   /** Records that this call was refused just now, so the user must be asked. */
@@ -215,14 +268,28 @@ export class CallGate implements ConfirmGate {
     this.now = now;
   }
 
+  // Once the user has answered, another turn must not revive an unanswered action.
+  expireAnswered() {
+    for (const [key, at] of this.refusals) if (this.answeredSince(at)) this.refusals.delete(key);
+  }
+
+  pending() {
+    return this.refusals.keys();
+  }
+
   confirmed(key: string): boolean {
     const at = this.refusals.get(key);
-    if (at === undefined || !this.answeredSince(at)) return false;
+    if (at === undefined || this.now() - at > TURN_REFUSAL_TTL_MS || !this.answeredSince(at))
+      return false;
     this.refusals.delete(key);
     return true;
   }
 
   refused(key: string): void {
+    // A revised prompt supersedes the previous proposal in this call.
+    if (key.startsWith("hark_prompt_update "))
+      for (const previous of this.refusals.keys())
+        if (previous.startsWith("hark_prompt_update ")) this.refusals.delete(previous);
     this.refusals.set(key, this.now());
   }
 }
@@ -275,6 +342,10 @@ export class TurnConfirm implements ConfirmGate {
     this.answerable = answerable;
   }
 
+  pending() {
+    return this.answerable.keys();
+  }
+
   confirmed(key: string): boolean {
     return this.answerable.delete(key);
   }
@@ -324,12 +395,41 @@ export class ToolRunner {
       return JSON.stringify({ error: `${call.name} is not available to voice.` });
     }
 
+    // A watch reply has no model history of the previous tool arguments. Reuse the
+    // exact proposal from this device's gate, never a regenerated approximation.
+    const confirmingPrompt = call.name === "hark_prompt_update" && args.confirm === true;
+    if (confirmingPrompt) {
+      const prefix = "hark_prompt_update ";
+      const pending = [...this.deps.gate.pending()].filter((key) => key.startsWith(prefix));
+      if (pending.length !== 1 || Object.keys(args).length !== 1)
+        return JSON.stringify({
+          error: "No unique pending prompt edit. Read the prompt and propose the change again.",
+        });
+      args = JSON.parse(pending[0]!.slice(prefix.length));
+    }
+
+    if (
+      call.name === "hark_prompt_update" &&
+      (typeof args.base !== "string" ||
+        args.base.length > BASE_PROMPT_LIMIT ||
+        typeof args.revision !== "string")
+    )
+      return JSON.stringify({
+        error: "Read the base prompt first. Provide its revision and up to 4000 characters.",
+      });
+
     if (needsConfirmation(this.policy.confirm, call.name, args)) {
       const key = `${call.name} ${canonicalArgs(args)}`;
-      if (!this.deps.gate.confirmed(key)) {
+      if (
+        (call.name === "hark_prompt_update" && !confirmingPrompt) ||
+        !this.deps.gate.confirmed(key)
+      ) {
         this.deps.gate.refused(key);
         return JSON.stringify({
-          confirmation_required: `${call.name}: ${summarizeArgs(args)}. Ask the user to confirm, and call it again with the same arguments only after they say yes.`,
+          confirmation_required:
+            call.name === "hark_prompt_update"
+              ? "Summarize the change for all devices, including any removals. Ask for confirmation. Only after a clear yes call hark_prompt_update with just confirm=true."
+              : `${call.name}: ${summarizeArgs(args)}. Ask the user to confirm, and call it again with the same arguments only after they say yes.`,
         });
       }
     }

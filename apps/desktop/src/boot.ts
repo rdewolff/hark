@@ -31,6 +31,8 @@ export interface BootOptions {
   fetchImpl?: typeof fetch;
 }
 
+import { remoteClient } from "./remote.ts";
+
 const LAUNCH_AGENT = "dev.hark.gateway";
 
 /**
@@ -40,6 +42,7 @@ const LAUNCH_AGENT = "dev.hark.gateway";
 export class Boot {
   state: BootState = { state: "blocked", reason: "crashed", message: "Starting…" };
   running: RunningGateway | undefined;
+  remote: ReturnType<typeof remoteClient>;
   private readonly staticApp: FetchTarget;
   private readonly listeners = new Set<(state: BootState) => void>();
   private lastCrashAt = 0;
@@ -53,7 +56,7 @@ export class Boot {
 
   /** The app the scheme handler forwards to. */
   app(): FetchTarget {
-    return this.running?.app ?? this.staticApp;
+    return this.remote ?? this.running?.app ?? this.staticApp;
   }
 
   onChange(listener: (state: BootState) => void): () => void {
@@ -78,6 +81,11 @@ export class Boot {
     if (this.running) return this.state;
     const { home, env, sealer, webRoot, run, platform } = this.options;
     try {
+      this.remote ??= remoteClient(home, sealer, this.staticApp);
+      if (this.remote) {
+        await this.remote.start();
+        return this.set({ state: "running", remoteOrigin: this.remote.origin });
+      }
       this.running = await startGateway({
         home,
         env,

@@ -61,6 +61,18 @@ Projects in T3 Code: website, api.`;
 
 export const CASES: EvalCase[] = [
   {
+    name: "Read Hark preferences without changing them",
+    conversation: [{ role: "user", text: "Quel est ton prompt de base personnalisé ?" }],
+    results: { hark_prompt_read: { base: "Réponds en français.", revision: "abc123" } },
+    expect: { calls: [{ anyOf: ["hark_prompt_read"] }], never: ["hark_prompt_update"] },
+  },
+  {
+    name: "Keep one-off preferences temporary",
+    mode: "turn",
+    conversation: [{ role: "user", text: "Juste pour cette réponse, sois bref. Merci !" }],
+    expect: { never: ["hark_prompt_update"] },
+  },
+  {
     name: "messy speech is resolved to the right thread",
     conversation: [
       {

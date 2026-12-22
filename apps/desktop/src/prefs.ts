@@ -8,6 +8,7 @@ export interface StoredPrefs {
   version: 1;
   setupCompleted: boolean;
   launchAtLogin: boolean;
+  showInDock: boolean;
   shortcuts: { call: string | null; mute: string | null };
   window: { x: number; y: number; width: number; height: number } | null;
   closeNoticeShown: boolean;
@@ -25,6 +26,7 @@ export function defaultPrefs(platform: NodeJS.Platform): StoredPrefs {
     version: 1,
     setupCompleted: false,
     launchAtLogin: false,
+    showInDock: true,
     shortcuts: defaultShortcuts(platform),
     window: null,
     closeNoticeShown: false,
@@ -58,6 +60,7 @@ export function parsePrefs(raw: unknown, platform: NodeJS.Platform): StoredPrefs
     version: 1,
     setupCompleted: raw.setupCompleted === true,
     launchAtLogin: raw.launchAtLogin === true,
+    showInDock: raw.showInDock !== false,
     shortcuts: {
       call: shortcut(shortcuts.call, defaults.shortcuts.call),
       mute: shortcut(shortcuts.mute, defaults.shortcuts.mute),
@@ -75,6 +78,7 @@ export function applyPatch(
   const next = { ...current, shortcuts: { ...current.shortcuts } };
   if (typeof patch.setupCompleted === "boolean") next.setupCompleted = patch.setupCompleted;
   if (typeof patch.launchAtLogin === "boolean") next.launchAtLogin = patch.launchAtLogin;
+  if (typeof patch.showInDock === "boolean") next.showInDock = patch.showInDock;
   if (patch.shortcuts) {
     if ("call" in patch.shortcuts) next.shortcuts.call = shortcut(patch.shortcuts.call, null);
     if ("mute" in patch.shortcuts) next.shortcuts.mute = shortcut(patch.shortcuts.mute, null);

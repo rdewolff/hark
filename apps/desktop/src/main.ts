@@ -103,9 +103,14 @@ async function start(): Promise<void> {
         },
   );
   log.info(`Hark ${VERSION} (Electron ${process.versions.electron}) for ${home}`);
-  if (selfTest || e2e) app.dock?.hide();
 
   const prefs = new PrefsStore(home);
+  const hidden =
+    selfTest ||
+    argv.includes("--hidden") ||
+    (process.platform === "darwin" && app.getLoginItemSettings().wasOpenedAtLogin === true);
+  if (process.platform === "darwin" && (hidden || !prefs.get().showInDock))
+    app.setActivationPolicy("accessory");
   // Development runs, the self-test and the end-to-end tests never touch the keychain; the tests
   // use a fake sealer so the vault's paths still run.
   const sealer = e2e ? fakeSealer : app.isPackaged && !selfTest ? safeStorageSealer() : undefined;
@@ -120,6 +125,7 @@ async function start(): Promise<void> {
     platform: process.platform,
     ...(selfTest ? { override: { listen: "127.0.0.1:0" } } : {}),
   });
+
   process.on("uncaughtException", (error) => void boot.crashed(error));
   process.on("unhandledRejection", (error) => void boot.crashed(error));
 
@@ -151,12 +157,10 @@ async function start(): Promise<void> {
   calls.onChange(() => sleep.set(calls.inCall));
   boot.onChange(() => calls.attach(boot.running?.gateway));
   await boot.start();
+  if (boot.remote && !prefs.get().setupCompleted)
+    prefs.update((current) => ({ ...current, setupCompleted: true }));
   calls.attach(boot.running?.gateway);
 
-  const hidden =
-    selfTest ||
-    argv.includes("--hidden") ||
-    (process.platform === "darwin" && app.getLoginItemSettings().wasOpenedAtLogin === true);
   window = createWindow({
     prefs,
     preload: join(here, "preload.cjs"),
@@ -166,6 +170,14 @@ async function start(): Promise<void> {
     quitting: () => quitting,
     onFirstHide: () => presence?.closeNotice(),
   });
+
+  const syncDock = () => {
+    if (process.platform !== "darwin" || selfTest) return;
+    const visible = prefs.get().showInDock && window?.isVisible();
+    app.setActivationPolicy(visible ? "regular" : "accessory");
+  };
+  window.on("show", syncDock);
+  window.on("hide", syncDock);
 
   /** Sends a call command to the page; a call started from outside always shows the window. */
   const command = (name: "start" | "hang-up" | "toggle-mute") => {
@@ -209,6 +221,7 @@ async function start(): Promise<void> {
     return {
       setupCompleted: value.setupCompleted,
       launchAtLogin: value.launchAtLogin,
+      showInDock: value.showInDock,
       shortcuts: { ...value.shortcuts },
       shortcutsActive: { ...(presence?.shortcuts.active ?? { call: false, mute: false }) },
     };
@@ -240,6 +253,7 @@ async function start(): Promise<void> {
       get: prefsView,
       set: (patch) => {
         prefs.update((current) => applyPatch(current, patch));
+        if (typeof patch.showInDock === "boolean") syncDock();
         presence?.applyPrefs();
         return prefsView();
       },

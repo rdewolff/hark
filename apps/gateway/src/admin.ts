@@ -47,6 +47,7 @@ function adminConfig(config: Config): AdminConfig {
   return {
     announce: config.announce,
     history: config.history,
+    instructions: { base: config.instructions.base },
     limits: { ...config.limits },
     listen: config.listen,
     publicUrl: config.publicUrl,
@@ -58,6 +59,7 @@ function adminConfig(config: Config): AdminConfig {
 const EDITABLE = new Set([
   "announce",
   "history",
+  "instructions",
   "limits",
   "listen",
   "publicUrl",
@@ -186,7 +188,13 @@ export async function applyConfigPatch(
   for (const [key, value] of Object.entries(patch)) {
     const before = raw[key];
     merged[key] =
-      key === "limits" && value && typeof value === "object" && before && typeof before === "object"
+      (key === "limits" || key === "instructions") &&
+      value &&
+      typeof value === "object" &&
+      !Array.isArray(value) &&
+      before &&
+      typeof before === "object" &&
+      !Array.isArray(before)
         ? { ...before, ...value }
         : value;
   }
@@ -304,6 +312,15 @@ export function adminRoutes(deps: AdminDeps): Hono<Env> {
     for (const key of Object.keys(patch))
       if (!EDITABLE.has(key))
         throw new GatewayError("bad_request", `${key} is not editable here.`, 400);
+    if ("instructions" in patch) {
+      const instructions = patch.instructions;
+      if (
+        !instructions ||
+        typeof instructions !== "object" ||
+        Object.keys(instructions).some((key) => key !== "base")
+      )
+        throw new GatewayError("bad_request", "Only the base prompt is editable here.", 400);
+    }
     return c.json(adminConfig(await applyConfigPatch(deps, patch)));
   });
 

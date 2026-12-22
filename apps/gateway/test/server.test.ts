@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createPairingCode } from "../src/devices.ts";
 import { Gateway } from "../src/gateway.ts";
 import { createApp } from "../src/server.ts";
-import { ConfigSchema, CredentialStore } from "../src/state.ts";
+import { loadConfig, ConfigSchema, CredentialStore } from "../src/state.ts";
 import {
   type FakeOpenAI,
   type FakeT3,
@@ -68,6 +68,39 @@ afterEach(async () => {
 });
 
 describe("routes", () => {
+  it("edits only the shared prompt on paired devices and rejects stale writes", async () => {
+    const path = "/v1/base-prompt";
+    const put = (body: unknown, headers = auth()) =>
+      app.request(path, { method: "PUT", headers, body: JSON.stringify(body) });
+    expect((await app.request(path)).status).toBe(401);
+    expect((await app.request(path, { method: "PUT" })).status).toBe(401);
+    writeFileSync(
+      join(home, "config.json"),
+      JSON.stringify({ instructions: { live: "Private." }, history: false }),
+    );
+    const initial = (await (await app.request(path, { headers: auth() })).json()) as {
+      revision: string;
+    };
+    expect(initial).toEqual({ base: "", revision: expect.any(String) });
+    expect((await put({ ...initial, base: "x".repeat(4001) })).status).toBe(400);
+    expect((await put({ ...initial, base: null })).status).toBe(400);
+    const saved = await put({
+      ...initial,
+      base: "  En français.  ",
+      history: true,
+      instructions: { live: "oops" },
+    });
+    expect(saved.status).toBe(200);
+    expect(loadConfig(home)).toMatchObject({
+      history: false,
+      instructions: { base: "En français.", live: "Private." },
+    });
+    expect(gateway.basePrompt().base).toBe("En français.");
+    expect((await put(initial)).status).toBe(409);
+    expect((await put({ ...gateway.basePrompt(), base: "" })).status).toBe(200);
+    expect(loadConfig(home).instructions.base).toBeNull();
+  });
+
   it("pairs once and rate limits guesses", async () => {
     expect(token).toMatch(/^[\w-]{43}$/);
     const responses = [];

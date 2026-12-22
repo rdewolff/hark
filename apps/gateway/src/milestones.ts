@@ -7,6 +7,7 @@ export const MILESTONE_NAMES = [
   "thread.run_settled",
   "thread.needs_input",
   "thread.input_resolved",
+  "pr.watch_wake",
 ] as const;
 
 export interface MilestoneDeps {
@@ -120,6 +121,16 @@ export class Milestones {
     }
 
     switch (m.type) {
+      case "pr.watch_wake": {
+        // Only interrupt for failures or the final result. T3 groups related PRs in one summary.
+        if (m.outcome !== "failed" && !m.watchEnded) return;
+        const summary = speakable(m.summary ?? "", 240);
+        if (summary)
+          this.deps.deliver(
+            `Pull request update${watched ? ` for "${watched.title}"` : ""}: ${summary}`,
+          );
+        return;
+      }
       case "thread.run_settled": {
         const status =
           m.outcome === "completed"

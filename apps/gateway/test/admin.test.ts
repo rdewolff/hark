@@ -129,6 +129,33 @@ describe("trusted requests", () => {
 });
 
 describe("admin routes", () => {
+  it("updates the base prompt without replacing existing instructions", async () => {
+    const path = join(home, "config.json");
+    const raw = JSON.parse(readFileSync(path, "utf8"));
+    writeFileSync(
+      path,
+      JSON.stringify({ ...raw, instructions: { live: "Voice style", backend: "Backend style" } }),
+    );
+    expect(await (await admin("/config")).json()).toMatchObject({ instructions: { base: null } });
+
+    const save = (base: string | null) =>
+      admin("/config", { method: "PATCH", ...json({ instructions: { base } }) });
+    const response = await save("Answer in French.");
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ instructions: { base: "Answer in French." } });
+    expect(running.gateway.config.instructions).toEqual({
+      base: "Answer in French.",
+      live: "Voice style",
+      backend: "Backend style",
+    });
+    expect((await save(null)).status).toBe(200);
+    expect(JSON.parse(readFileSync(path, "utf8")).instructions).toEqual({
+      base: null,
+      live: "Voice style",
+      backend: "Backend style",
+    });
+  });
+
   it("reports status", async () => {
     const status = (await (await admin("/status")).json()) as Record<string, any>;
     expect(status).toMatchObject({

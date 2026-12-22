@@ -54,6 +54,7 @@ export interface HomeOptions {
   /** The command line's own copy of both secrets, in credentials.json. */
   cliCopy?: boolean;
   setupCompleted?: boolean;
+  showInDock?: boolean;
   /** Extra config.json keys. */
   config?: Record<string, unknown>;
   /** T3 Code's server-runtime.json: present (default), or absent for a stopped T3 Code. */
@@ -120,6 +121,7 @@ export async function prepareHome(options: HomeOptions): Promise<PreparedHome> {
       version: 1,
       setupCompleted: options.setupCompleted ?? true,
       launchAtLogin: false,
+      showInDock: options.showInDock ?? false,
       shortcuts: { call: null, mute: null },
     }),
   );

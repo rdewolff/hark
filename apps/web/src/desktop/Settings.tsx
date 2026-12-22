@@ -5,12 +5,14 @@ import type {
   DoctorResult,
   UpdateState,
 } from "@hark/core";
-import { CircleAlert, CircleCheck, TriangleAlert, X } from "lucide-react";
-import { type ReactNode, useEffect, useState } from "react";
+import { CircleAlert, CircleCheck, TriangleAlert } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
 
 import { AudioDevices } from "../components/AudioDevices";
 import { Button } from "../components/ui/button";
+import { BasePromptSettings } from "./BasePromptSettings";
 import { PhoneSection } from "./PairPhone";
+import { SettingsLayout, type SettingsSection } from "./SettingsLayout";
 import { shortcutLabel, T3Step } from "./Setup";
 import type { AdminState } from "./useAdmin";
 import {
@@ -31,7 +33,6 @@ import {
 const UNOFFICIAL =
   "Hark is an independent project. It is not affiliated with or endorsed by T3 Tools, Inc. T3 Code is their trademark.";
 
-/** The Settings sheet (§11.5): one column over the main window. */
 export function Settings({
   bridge,
   admin,
@@ -40,6 +41,7 @@ export function Settings({
   onClose,
   onPairPhone,
   minutesToday,
+  initialSection,
 }: {
   bridge: DesktopBridge;
   admin: AdminState;
@@ -48,54 +50,28 @@ export function Settings({
   onClose: () => void;
   onPairPhone: () => void;
   minutesToday: number | null;
+  initialSection?: SettingsSection;
 }) {
   if (!admin.status) return null;
   return (
-    <Sheet title="Settings" onClose={onClose}>
-      <T3Section bridge={bridge} admin={admin} />
-      <OpenAISection admin={admin} minutesToday={minutesToday} />
-      <Section title="Audio">
-        <AudioDevices />
-      </Section>
-      <CallsSection admin={admin} />
-      <PhoneSection bridge={bridge} admin={admin} onPairPhone={onPairPhone} />
-      <GeneralSection bridge={bridge} prefs={prefs} onPrefs={onPrefs} />
-      <AboutSection bridge={bridge} admin={admin} />
-    </Sheet>
-  );
-}
-
-export function Sheet({
-  title,
-  onClose,
-  children,
-}: {
-  title: string;
-  onClose: () => void;
-  children: ReactNode;
-}) {
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => event.key === "Escape" && onClose();
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
-  return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label={title}
-      className="fixed inset-0 z-30 flex flex-col bg-background"
-    >
-      <header className="app-header flex h-13 shrink-0 items-center justify-between gap-3 border-b px-4 sm:px-5">
-        <h1 className="text-sm font-semibold">{title}</h1>
-        <Button variant="ghost-muted" size="icon" onClick={onClose} aria-label={`Close ${title}`}>
-          <X />
-        </Button>
-      </header>
-      <div className="flex-1 overflow-y-auto">
-        <div className="mx-auto w-full max-w-[36rem] px-4 pb-10 sm:px-5">{children}</div>
-      </div>
-    </div>
+    <SettingsLayout
+      initialSection={initialSection}
+      onClose={onClose}
+      sections={{
+        general: <GeneralSection bridge={bridge} prefs={prefs} onPrefs={onPrefs} />,
+        t3: <T3Section bridge={bridge} admin={admin} />,
+        assistant: <BasePromptSettings admin={admin} />,
+        openai: <OpenAISection admin={admin} minutesToday={minutesToday} />,
+        audio: (
+          <Section title="Devices">
+            <AudioDevices />
+          </Section>
+        ),
+        calls: <CallsSection admin={admin} />,
+        phone: <PhoneSection bridge={bridge} admin={admin} onPairPhone={onPairPhone} />,
+        about: <AboutSection bridge={bridge} admin={admin} />,
+      }}
+    />
   );
 }
 
@@ -142,7 +118,7 @@ function T3Section({ bridge, admin }: { bridge: DesktopBridge; admin: AdminState
   const selected = t3.targets.find((target) => target.id === t3.selected);
   const expires = t3.expiresAt ? new Date(t3.expiresAt).toLocaleDateString() : null;
   return (
-    <Section title="T3 Code">
+    <Section title="Connection">
       {changing ? (
         <div className="rounded-lg border p-3">
           <T3Step
@@ -160,8 +136,8 @@ function T3Section({ bridge, admin }: { bridge: DesktopBridge; admin: AdminState
       ) : (
         <>
           <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm">
-            <dt className="text-muted-foreground">Which</dt>
-            <dd>{selected?.label ?? "This computer"}</dd>
+            <dt className="text-muted-foreground">Target</dt>
+            <dd className="wrap-anywhere">{selected?.label ?? "This computer"}</dd>
             <dt className="text-muted-foreground">Version</dt>
             <dd>
               {selected?.running
@@ -225,92 +201,120 @@ function OpenAISection({
     });
   const openai = status.openai;
   return (
-    <Section title="OpenAI">
-      {openai.configured ? (
-        <p className="text-sm">
-          <span className="font-mono">{openai.hint}</span>{" "}
-          <span className="text-muted-foreground">{KEPT[openai.source ?? "app"]}</span>
-        </p>
-      ) : (
-        <Muted>No OpenAI key yet.</Muted>
-      )}
-      {minutesToday !== null && <Muted className="mt-1">{minutesToday} min of voice today</Muted>}
-      {replacing ? (
-        <form
-          onSubmit={(event) => {
-            event.preventDefault();
-            void save(false);
-          }}
-        >
-          <TextField
-            label="OpenAI API key"
-            type="password"
-            value={key}
-            onChange={setKey}
-            autoFocus
-          />
-          {code === "openai_model_unavailable" ? (
-            <>
-              <ErrorLine>{action.error?.message}</ErrorLine>
-              <Button variant="outline" className="mt-2" onClick={() => void save(true)}>
-                Save anyway
+    <>
+      <Section title="API key">
+        {openai.configured ? (
+          <p className="text-sm">
+            <span className="font-mono">{openai.hint}</span>{" "}
+            <span className="text-muted-foreground">{KEPT[openai.source ?? "app"]}</span>
+          </p>
+        ) : (
+          <Muted>No OpenAI key yet.</Muted>
+        )}
+        {replacing ? (
+          <form
+            onSubmit={(event) => {
+              event.preventDefault();
+              void save(false);
+            }}
+          >
+            <TextField
+              label="OpenAI API key"
+              type="password"
+              value={key}
+              onChange={setKey}
+              autoFocus
+            />
+            {code === "openai_model_unavailable" ? (
+              <>
+                <ErrorLine>{action.error?.message}</ErrorLine>
+                <Button variant="outline" className="mt-2" onClick={() => void save(true)}>
+                  Save anyway
+                </Button>
+              </>
+            ) : (
+              <ErrorLine error={action.error} />
+            )}
+            <div className="mt-3 flex gap-2">
+              <Button type="submit" disabled={!key.trim()}>
+                <Spinner show={action.busy === "save"} />
+                Save
               </Button>
-            </>
-          ) : (
-            <ErrorLine error={action.error} />
-          )}
+              <Button
+                variant="ghost-muted"
+                onClick={() => {
+                  // The typed key is not kept for the next time the form opens.
+                  setKey("");
+                  setReplacing(false);
+                }}
+              >
+                Cancel
+              </Button>
+            </div>
+          </form>
+        ) : (
           <div className="mt-3 flex gap-2">
-            <Button type="submit" disabled={!key.trim()}>
-              <Spinner show={action.busy === "save"} />
-              Save
+            <Button variant="outline" onClick={() => setReplacing(true)}>
+              {openai.configured ? "Replace" : "Enter a key"}
             </Button>
-            <Button
-              variant="ghost-muted"
-              onClick={() => {
-                // The typed key is not kept for the next time the form opens.
-                setKey("");
-                setReplacing(false);
-              }}
-            >
-              Cancel
-            </Button>
+            {openai.configured && openai.source !== "env" && (
+              <Button
+                variant="ghost-muted"
+                onClick={() =>
+                  void action.run("remove", () => admin.act((a) => a.removeOpenAIKey()))
+                }
+              >
+                Remove
+              </Button>
+            )}
           </div>
-        </form>
-      ) : (
-        <div className="mt-3 flex gap-2">
-          <Button variant="outline" onClick={() => setReplacing(true)}>
-            {openai.configured ? "Replace" : "Enter a key"}
-          </Button>
-          {openai.configured && openai.source !== "env" && (
-            <Button
-              variant="ghost-muted"
-              onClick={() => void action.run("remove", () => admin.act((a) => a.removeOpenAIKey()))}
-            >
-              Remove
-            </Button>
-          )}
-        </div>
+        )}
+        {!replacing && <ErrorLine error={action.error} />}
+        {status.secrets.cliCopy.openaiApiKey && (
+          <CliCopyNote kind="openaiApiKey" inApp={openai.source === "app"} admin={admin} />
+        )}
+      </Section>
+      {minutesToday !== null && (
+        <Section title="Usage">
+          <Muted>{minutesToday} min of voice today</Muted>
+        </Section>
       )}
-      {!replacing && <ErrorLine error={action.error} />}
-      {status.secrets.cliCopy.openaiApiKey && (
-        <CliCopyNote kind="openaiApiKey" inApp={openai.source === "app"} admin={admin} />
-      )}
-    </Section>
+    </>
   );
 }
 
 function CallsSection({ admin }: { admin: AdminState }) {
   const [config, setConfig] = useState<AdminConfig | null>(null);
-  const action = useAction();
+  const { error, run } = useAction();
+  const load = useCallback(
+    () => run("load", async () => setConfig(await admin.admin.config())),
+    [admin.admin, run],
+  );
   useEffect(() => {
-    void admin.admin.config().then(setConfig);
-  }, [admin.admin]);
-  if (!config) return null;
+    void load();
+  }, [load]);
+  if (!config)
+    return (
+      <div className="py-4">
+        {error ? (
+          <>
+            <ErrorLine error={error} />
+            <Button variant="outline" className="mt-2" onClick={() => void load()}>
+              Try again
+            </Button>
+          </>
+        ) : (
+          <p role="status" className="text-sm text-muted-foreground">
+            Loading call settings…
+          </p>
+        )}
+      </div>
+    );
   // Shown at once, and taken back if it was not saved.
   const patch = (next: Partial<AdminConfig>) => {
     const before = config;
     setConfig({ ...config, ...next });
-    return action.run("patch", async () => {
+    return run("patch", async () => {
       try {
         setConfig(await admin.act((a) => a.updateConfig(next)));
       } catch (error) {
@@ -320,10 +324,10 @@ function CallsSection({ admin }: { admin: AdminState }) {
     });
   };
   return (
-    <Section title="Calls">
+    <>
       <RadioRows
         name="announce"
-        legend="Announce"
+        legend="Thread announcements"
         value={config.announce}
         onChange={(announce) => void patch({ announce })}
         options={[
@@ -331,31 +335,33 @@ function CallsSection({ admin }: { admin: AdminState }) {
           { value: "all", label: "Every thread" },
         ]}
       />
-      <div className="mt-3">
+      <Section title="Conversation history">
         <Checkbox
           label="Remember the conversation between calls"
           checked={config.history}
           onChange={(history) => void patch({ history })}
         />
-      </div>
-      <NumberRow
-        label="Hang up after this many quiet minutes"
-        value={config.limits.standbyCloseMinutes}
-        min={1}
-        max={60}
-        onCommit={(value) =>
-          void patch({ limits: { ...config.limits, standbyCloseMinutes: value } })
-        }
-      />
-      <NumberRow
-        label="Longest call, in minutes"
-        value={config.limits.maxCallMinutes}
-        min={5}
-        max={240}
-        onCommit={(value) => void patch({ limits: { ...config.limits, maxCallMinutes: value } })}
-      />
-      <ErrorLine error={action.error} />
-    </Section>
+      </Section>
+      <Section title="Call duration">
+        <NumberRow
+          label="Hang up after this many quiet minutes"
+          value={config.limits.standbyCloseMinutes}
+          min={1}
+          max={60}
+          onCommit={(value) =>
+            void patch({ limits: { ...config.limits, standbyCloseMinutes: value } })
+          }
+        />
+        <NumberRow
+          label="Longest call, in minutes"
+          value={config.limits.maxCallMinutes}
+          min={5}
+          max={240}
+          onCommit={(value) => void patch({ limits: { ...config.limits, maxCallMinutes: value } })}
+        />
+      </Section>
+      <ErrorLine error={error} />
+    </>
   );
 }
 
@@ -463,11 +469,13 @@ function ShortcutRow({
   );
 }
 
-function GeneralSection({
+export function GeneralSection({
   bridge,
   prefs,
   onPrefs,
+  remote = false,
 }: {
+  remote?: boolean;
   bridge: DesktopBridge;
   prefs: DesktopPrefs;
   onPrefs: (prefs: DesktopPrefs) => void;
@@ -475,36 +483,50 @@ function GeneralSection({
   const set = async (patch: Parameters<DesktopBridge["prefs"]["set"]>[0]) =>
     onPrefs(await bridge.prefs.set(patch));
   return (
-    <Section title="General">
-      <Checkbox
-        label="Start Hark when I log in"
-        checked={prefs.launchAtLogin}
-        onChange={(launchAtLogin) => void set({ launchAtLogin })}
-      />
-      <ShortcutRow
-        label="Call or hang up"
-        value={prefs.shortcuts.call}
-        active={prefs.shortcutsActive.call}
-        platform={bridge.platform}
-        onChange={(call) => void set({ shortcuts: { ...prefs.shortcuts, call } })}
-      />
-      <ShortcutRow
-        label="Mute, during a call"
-        value={prefs.shortcuts.mute}
-        active={prefs.shortcutsActive.mute || !prefs.shortcuts.mute}
-        platform={bridge.platform}
-        onChange={(mute) => void set({ shortcuts: { ...prefs.shortcuts, mute } })}
-      />
-      <div className="mt-4">
-        <Button variant="outline" onClick={() => void bridge.app.openConfigFile()}>
-          Open config file
-        </Button>
-        <Muted className="mt-1.5">
-          For voice, models, prompts and tool lists. Hark reads this file when it starts. Restart
-          Hark after editing it.
-        </Muted>
-      </div>
-    </Section>
+    <>
+      <Section title={bridge.platform === "darwin" ? "Startup and Dock" : "Startup"}>
+        <Checkbox
+          label="Start Hark when I log in"
+          checked={prefs.launchAtLogin}
+          onChange={(launchAtLogin) => void set({ launchAtLogin })}
+        />
+        {bridge.platform === "darwin" && (
+          <Checkbox
+            label="Show Hark in the Dock"
+            checked={prefs.showInDock}
+            onChange={(showInDock) => void set({ showInDock })}
+            detail="The Dock icon disappears when you hide the window. Hark stays in the menu bar."
+          />
+        )}
+      </Section>
+      <Section title="Keyboard shortcuts">
+        <ShortcutRow
+          label="Call or hang up"
+          value={prefs.shortcuts.call}
+          active={prefs.shortcutsActive.call}
+          platform={bridge.platform}
+          onChange={(call) => void set({ shortcuts: { ...prefs.shortcuts, call } })}
+        />
+        <ShortcutRow
+          label="Mute, during a call"
+          value={prefs.shortcuts.mute}
+          active={prefs.shortcutsActive.mute || !prefs.shortcuts.mute}
+          platform={bridge.platform}
+          onChange={(mute) => void set({ shortcuts: { ...prefs.shortcuts, mute } })}
+        />
+      </Section>
+      {!remote && (
+        <Section title="Advanced">
+          <Button variant="outline" onClick={() => void bridge.app.openConfigFile()}>
+            Open config file
+          </Button>
+          <Muted className="mt-1.5">
+            For voice, models, prompts and tool lists. Hark reads this file when it starts. Restart
+            Hark after editing it.
+          </Muted>
+        </Section>
+      )}
+    </>
   );
 }
 
@@ -566,45 +588,51 @@ function AboutSection({ bridge, admin }: { bridge: DesktopBridge; admin: AdminSt
   const [doctor, setDoctor] = useState<DoctorResult | null>(null);
   const action = useAction();
   return (
-    <Section title="About">
-      <p className="text-sm">Hark {bridge.appVersion || admin.status!.version}</p>
-      <div className="mt-2">
-        <UpdateRow bridge={bridge} />
-      </div>
-      <div className="mt-3 flex flex-wrap gap-2">
-        <Button
-          variant="outline"
-          onClick={() =>
-            void action.run("doctor", async () => setDoctor(await admin.admin.doctor()))
-          }
-        >
-          <Spinner show={action.busy === "doctor"} />
-          Run checks
-        </Button>
-        <Button variant="outline" onClick={() => void bridge.app.showLog()}>
-          Show log
-        </Button>
-      </div>
-      {doctor && (
-        <ul className="mt-3 flex flex-col gap-1 text-sm" aria-label="Checks">
-          {doctor.checks.map((check) => (
-            <li key={check.id} className="flex items-start gap-2">
-              {check.level === "pass" ? (
-                <CircleCheck className="mt-0.5 size-4 shrink-0 text-emerald-500" />
-              ) : check.level === "warn" ? (
-                <TriangleAlert className="mt-0.5 size-4 shrink-0 text-warning-foreground" />
-              ) : (
-                <CircleAlert className="mt-0.5 size-4 shrink-0 text-destructive-foreground" />
-              )}
-              <span>{check.text}</span>
-            </li>
-          ))}
-        </ul>
-      )}
-      <ErrorLine error={action.error} />
-      <Muted className="mt-3">Hark keeps its data in {admin.status!.home}.</Muted>
-      <Muted className="mt-2">{UNOFFICIAL}</Muted>
-      <Muted className="mt-2">MIT licence.</Muted>
-    </Section>
+    <>
+      <Section title="Version and updates">
+        <p className="text-sm">Hark {bridge.appVersion || admin.status!.version}</p>
+        <div className="mt-2">
+          <UpdateRow bridge={bridge} />
+        </div>
+      </Section>
+      <Section title="Diagnostics">
+        <div className="flex flex-wrap gap-2">
+          <Button
+            variant="outline"
+            onClick={() =>
+              void action.run("doctor", async () => setDoctor(await admin.admin.doctor()))
+            }
+          >
+            <Spinner show={action.busy === "doctor"} />
+            Run checks
+          </Button>
+          <Button variant="outline" onClick={() => void bridge.app.showLog()}>
+            Show log
+          </Button>
+        </div>
+        {doctor && (
+          <ul className="mt-3 flex flex-col gap-1 text-sm" aria-label="Checks">
+            {doctor.checks.map((check) => (
+              <li key={check.id} className="flex items-start gap-2">
+                {check.level === "pass" ? (
+                  <CircleCheck className="mt-0.5 size-4 shrink-0 text-emerald-500" />
+                ) : check.level === "warn" ? (
+                  <TriangleAlert className="mt-0.5 size-4 shrink-0 text-warning-foreground" />
+                ) : (
+                  <CircleAlert className="mt-0.5 size-4 shrink-0 text-destructive-foreground" />
+                )}
+                <span>{check.text}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+        <ErrorLine error={action.error} />
+        <Muted className="mt-3 wrap-anywhere">Hark keeps its data in {admin.status!.home}.</Muted>
+      </Section>
+      <Section title="License">
+        <Muted>MIT licence.</Muted>
+        <Muted className="mt-2">{UNOFFICIAL}</Muted>
+      </Section>
+    </>
   );
 }

@@ -66,12 +66,41 @@ afterEach(async () => {
 });
 
 describe("Milestones.handle", () => {
+  it("does not re-read a remote launch on the local machine", async () => {
+    await threads.onToolResult(
+      "t3_thread_launch",
+      { environmentId: "other" },
+      textResult({ threadId: "t1" }),
+    );
+    expect(threads.list()).toEqual([]);
+    expect(t3.calls).toEqual([]);
+  });
+
   it("ignores threads it does not watch, and subagents", async () => {
     const m = milestones();
     await m.handle(event({ outcome: "completed" }));
     threads.upsert("t1", { title: "Upgrade deps" });
     await m.handle(event({ outcome: "completed", isSubagentChild: true }));
     expect(said).toEqual([]);
+  });
+
+  it("only announces actionable PR updates for watched threads", async () => {
+    const m = milestones();
+    const wake = {
+      type: "pr.watch_wake",
+      summary: "Checks failed. https://example.org",
+      outcome: "failed",
+    } as const;
+    await m.handle(event(wake));
+    threads.upsert("t1", { title: "Login", status: "completed" });
+    await m.handle(event({ ...wake, outcome: "updated" }));
+    await m.handle(event(wake));
+    await m.handle(event({ ...wake, outcome: "completed", watchEnded: true, summary: "Merged." }));
+    expect(said).toEqual([
+      'Pull request update for "Login": Checks failed.',
+      'Pull request update for "Login": Merged.',
+    ]);
+    expect(threads.get("t1")?.status).toBe("completed");
   });
 
   it("announces every top-level thread with announce: all", async () => {

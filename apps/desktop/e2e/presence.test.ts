@@ -73,6 +73,7 @@ describe("tray, shortcuts and start at login", () => {
     );
     expect(held.shortcutsActive.call).toBe(false);
     await page.getByRole("button", { name: "Settings" }).click();
+    await page.getByRole("button", { name: "General", exact: true }).click();
     await page.getByText("In use by another app").waitFor();
     const free = await page.evaluate(() =>
       (window as any).harkDesktop.prefs.set({
