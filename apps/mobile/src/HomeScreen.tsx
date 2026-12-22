@@ -149,12 +149,7 @@ export function HomeScreen({
         inside={focus !== null}
       />
       {phaseText && (
-        <T
-          tone="muted"
-          size={14}
-          accessibilityLiveRegion="polite"
-          style={{ textAlign: "center" }}
-        >
+        <T tone="muted" size={14} accessibilityLiveRegion="polite" style={{ textAlign: "center" }}>
           {phaseText}
           {scope}
           {call.muted ? " · Muted" : ""}
