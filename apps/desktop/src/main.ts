@@ -179,6 +179,10 @@ async function start(): Promise<void> {
   };
   window.on("show", syncDock);
   window.on("hide", syncDock);
+  // macOS sends those two when the window is covered or uncovered: opened or closed behind another
+  // app's window, it sends neither.
+  window.on("close", syncDock);
+  app.on("did-become-active", syncDock);
 
   /** Sends a call command to the page; a call started from outside always shows the window. */
   const command = (name: "start" | "hang-up" | "toggle-mute") => {

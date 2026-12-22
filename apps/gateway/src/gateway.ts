@@ -840,7 +840,10 @@ export class Gateway {
       if (error instanceof T3AuthError) throw new GatewayError("t3_auth_expired", message, 503);
       if (error instanceof T3UnreachableError)
         throw new GatewayError("t3_unreachable", message, 503);
-      if (error instanceof T3RpcError) throw new GatewayError("not_found", message, 404);
+      if (error instanceof T3RpcError) {
+        log.warn(`could not enter thread ${threadId}: ${message}`);
+        throw new GatewayError("not_found", "T3 Code couldn't open that thread.", 404);
+      }
       throw new GatewayError("move_failed", message, 502);
     }
   }
