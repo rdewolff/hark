@@ -631,7 +631,7 @@ Same three states as web. What the native app adds, and the reason it exists:
 - Audio routes to Bluetooth and wired headsets when present, else the loudspeaker (`react-native-incall-manager` in its `video` mode, whose default route is the speaker).
 - The gateway URL comes from the QR; no typing.
 
-During a call each thread row has an **Enter** button beside its link, not inside it: VoiceOver reads a link as one element. Inside a thread (§5.11), a bar under the header names it and leads back to **All threads**, its last message takes the place of the list, and the orb is smaller, held by a second ring. On its side, the phone draws the orb smaller still and keeps captions to two lines, so that they fit under the bar. A gateway older than 0.3.0 sends no `focus`, and the buttons stay hidden.
+During a call each thread row has an **Enter** button beside its link, not inside it: VoiceOver reads a link as one element. Inside a thread (§5.11), a bar under the header names it and leads back to **All threads**, its last message takes the place of the list, and the orb is smaller, held by a second ring. On its side, a phone draws the orb smaller still and shows only the last caption, on two lines, so that it fits under the bar. A gateway older than 0.3.0 sends no `focus`, and the buttons stay hidden.
 
 `rtc` is `react-native-webrtc`'s `RTCPeerConnection` and `mediaDevices.getUserMedia`. No other platform code in the call path.
 

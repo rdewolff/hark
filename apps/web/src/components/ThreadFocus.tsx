@@ -9,12 +9,12 @@ import { Button } from "./ui/button";
 /** Which thread the call is inside, and the way back to all of them. */
 export function ThreadBar({
   focus,
-  leaving,
+  disabled,
   onLeave,
   ref,
 }: {
   focus: ThreadFocus;
-  leaving: boolean;
+  disabled: boolean;
   onLeave: () => void;
   ref?: Ref<HTMLElement>;
 }) {
@@ -26,7 +26,7 @@ export function ThreadBar({
       className="sticky top-13 z-10 border-b bg-[color-mix(in_srgb,var(--primary)_12%,var(--background))] outline-none"
     >
       <div className="flex items-center gap-3 px-4 py-2 sm:px-5">
-        <Button variant="outline" size="sm" onClick={onLeave} disabled={leaving}>
+        <Button variant="outline" size="sm" onClick={onLeave} disabled={disabled}>
           <ArrowLeft />
           All threads
         </Button>

@@ -1,21 +1,25 @@
 import { STATUS_LABEL, type ThreadFocus } from "@hark/core";
 import { IconArrowLeft, IconArrowUpRight } from "@tabler/icons-react-native";
-import { Linking, Pressable, View } from "react-native";
+import type { Ref } from "react";
+import { type HostInstance, Linking, Pressable, View } from "react-native";
 
 import { useTheme } from "../theme";
 import { Rich } from "./Notices";
 import { StatusDot } from "./Threads";
-import { Button, T } from "./ui";
+import { Button, BUTTON_TEXT_SCALE, T } from "./ui";
 
 /** Which thread the call is inside, and the way back to all of them. */
 export function ThreadBar({
   focus,
-  leaving,
+  disabled,
   onLeave,
+  ref,
 }: {
   focus: ThreadFocus;
-  leaving: boolean;
+  disabled: boolean;
   onLeave: () => void;
+  /** The thread's name: where VoiceOver goes on after entering it. */
+  ref?: Ref<HostInstance>;
 }) {
   const theme = useTheme();
   const { link } = focus;
@@ -40,16 +44,17 @@ export function ThreadBar({
         accessibilityRole="button"
         accessibilityLabel="All threads"
         accessibilityHint="Leaves this thread. The call goes on."
-        disabled={leaving}
+        disabled={disabled}
         onPress={onLeave}
         hitSlop={4}
       >
         <IconArrowLeft size={16} color={theme.foreground} />
-        <T weight="medium" size={14}>
+        <T weight="medium" size={14} maxFontSizeMultiplier={BUTTON_TEXT_SCALE}>
           All threads
         </T>
       </Button>
       <View
+        ref={ref}
         accessible
         accessibilityRole="header"
         accessibilityLabel={`Inside the thread ${focus.title}${focus.project ? `, in ${focus.project}` : ""}, ${STATUS_LABEL[focus.status]}`}

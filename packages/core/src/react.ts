@@ -200,6 +200,10 @@ export function useCall(gateway: GatewayState, rtc: Rtc, hooks: CallHooks = {}) 
   const [muted, setMuted] = useState(false);
   const [ending, setEnding] = useState(false);
   const callRef = useRef<Call | null>(null);
+  /** The call a move into or out of a thread is under way in. */
+  const moving = useRef<Call | null>(null);
+  /** The thread being entered, `null` while leaving one, `undefined` when neither. */
+  const [movingTo, setMovingTo] = useState<string | null | undefined>(undefined);
   const hooksRef = useRef(hooks);
   hooksRef.current = hooks;
   const { onEvent, notify, api, audience } = gateway;
@@ -227,6 +231,8 @@ export function useCall(gateway: GatewayState, rtc: Rtc, hooks: CallHooks = {}) 
     setCaptions([]);
     setMuted(false);
     setEnding(false);
+    moving.current = null;
+    setMovingTo(undefined);
     let ended = false;
     const end = () => {
       if (ended) return;
@@ -269,9 +275,12 @@ export function useCall(gateway: GatewayState, rtc: Rtc, hooks: CallHooks = {}) 
     }
   }, [api, rtc, notify]);
 
+  /** The call being hung up: moving it is pointless, and a move that fails is no news. */
+  const hangingUp = useRef<Call | null>(null);
   const hangUp = useCallback(async () => {
     const call = callRef.current;
     if (!call) return;
+    hangingUp.current = call;
     setEnding(true);
     await call.hangUp();
   }, []);
@@ -299,23 +308,24 @@ export function useCall(gateway: GatewayState, rtc: Rtc, hooks: CallHooks = {}) 
     [notify],
   );
 
-  const moving = useRef(false);
-  /** The thread being entered, `null` while leaving one, `undefined` when neither. */
-  const [movingTo, setMovingTo] = useState<string | null | undefined>(undefined);
   /** Goes into a thread, or back to all of them. `gateway.focus` changes once it is done. */
   const move = useCallback(
     async (threadId: string | null) => {
       const call = callRef.current;
-      if (!call || moving.current) return;
-      moving.current = true;
+      if (!call || moving.current || hangingUp.current === call) return;
+      moving.current = call;
       setMovingTo(threadId);
       try {
         await api.focus(call.callId, threadId);
       } catch (error) {
-        notify("error", describeError(error, audienceRef.current));
+        if (callRef.current === call && hangingUp.current !== call)
+          notify("error", describeError(error, audienceRef.current));
       } finally {
-        moving.current = false;
-        setMovingTo(undefined);
+        // The answer can come after the next call started: that one has its own moves.
+        if (moving.current === call) {
+          moving.current = null;
+          setMovingTo(undefined);
+        }
       }
     },
     [api, notify],
@@ -330,9 +340,15 @@ export function useCall(gateway: GatewayState, rtc: Rtc, hooks: CallHooks = {}) 
   }, [api]);
 
   const inCall = phase !== "idle" && phase !== "closed";
+  // While this call is being set up, the gateway may still be in another device's call.
+  const connected = inCall && phase !== "connecting";
   return {
     phase,
     inCall,
+    /** The thread this call is inside. */
+    focus: (connected && gateway.focus) || null,
+    /** Whether this call can go into a thread: older gateways can't. */
+    canEnter: connected && gateway.focus !== undefined,
     captions,
     muted,
     ending,

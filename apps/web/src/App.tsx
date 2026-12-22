@@ -126,9 +126,7 @@ export function Workspace({
     app: Boolean(chrome),
   });
   const call = useBrowserCall(gateway, chrome || remoteOrigin ? desktop : null);
-  const { inCall, toggleMute, hangUp, leaveThread } = call;
-  /** The thread this window's call is inside. */
-  const focus = (inCall && gateway.focus) || null;
+  const { inCall, focus, toggleMute, hangUp, leaveThread } = call;
   const insideId = focus?.threadId;
   const covered = chrome?.covered ?? remoteSettingsOpen ?? false;
   const inApp = Boolean(chrome);
@@ -242,7 +240,7 @@ export function Workspace({
         <ThreadBar
           ref={place}
           focus={focus}
-          leaving={call.movingTo !== undefined}
+          disabled={call.movingTo !== undefined || call.ending}
           onLeave={() => void leaveThread()}
         />
       )}
@@ -354,12 +352,9 @@ export function Workspace({
             <ThreadList
               ref={place}
               threads={gateway.threads}
-              onEnter={
-                inCall && call.phase !== "connecting" && gateway.focus !== undefined
-                  ? (threadId) => void call.enterThread(threadId)
-                  : undefined
-              }
+              onEnter={call.canEnter ? (threadId) => void call.enterThread(threadId) : undefined}
               entering={call.movingTo}
+              ending={call.ending}
             />
           )}
 

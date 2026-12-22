@@ -42,6 +42,9 @@ export function T({
   );
 }
 
+/** For a button beside a title: its height is fixed, and the title needs the width. */
+export const BUTTON_TEXT_SCALE = 1.4;
+
 type Variant = "primary" | "outline" | "destructive" | "ghost";
 
 export function Button({

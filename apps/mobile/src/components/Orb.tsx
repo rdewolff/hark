@@ -28,6 +28,7 @@ export function Orb({
   const spin = useRef(new Animated.Value(0)).current;
   /** How far the orb is into a thread, 0 to 1. */
   const depth = useRef(new Animated.Value(inside ? 1 : 0)).current;
+  const shrink = useRef(depth.interpolate({ inputRange: [0, 1], outputRange: [1, 0.78] })).current;
   const [speaker, setSpeaker] = useState<"user" | "voice">("voice");
   const [reduced, setReduced] = useState(false);
   const [bar, setBar] = useState(0);
@@ -105,7 +106,6 @@ export function Orb({
   const arc = 154 * unit;
   const center = 18 * unit;
   const outer = 180 * unit;
-  const shrink = depth.interpolate({ inputRange: [0, 1], outputRange: [1, 0.78] });
   const rotate = spin.interpolate({ inputRange: [0, 1], outputRange: ["0deg", "360deg"] });
 
   return (

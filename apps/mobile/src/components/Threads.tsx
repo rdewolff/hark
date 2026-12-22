@@ -1,10 +1,10 @@
 import { relativeTime, STATUS_LABEL, type ThreadCard } from "@hark/core";
 import { IconArrowRight, IconArrowUpRight } from "@tabler/icons-react-native";
-import { useEffect, useState } from "react";
-import { Linking, Pressable, View } from "react-native";
+import { type Ref, useEffect, useState } from "react";
+import { type HostInstance, Linking, Pressable, View } from "react-native";
 
 import { statusColor, useTheme } from "../theme";
-import { Button, T } from "./ui";
+import { Button, BUTTON_TEXT_SCALE, T } from "./ui";
 
 export function StatusDot({ status }: { status: ThreadCard["status"] }) {
   const theme = useTheme();
@@ -24,12 +24,18 @@ export function Threads({
   threads,
   onEnter,
   entering,
+  ending = false,
+  ref,
 }: {
   threads: ThreadCard[];
   /** Takes the call into a thread; without it (no call, or an older gateway) rows only link. */
   onEnter?: ((threadId: string) => void) | undefined;
   /** The thread being entered. */
   entering?: string | null | undefined;
+  /** The call is being hung up. */
+  ending?: boolean;
+  /** The heading: where VoiceOver goes on after leaving a thread. */
+  ref?: Ref<HostInstance>;
 }) {
   const theme = useTheme();
   const [now, setNow] = useState(Date.now());
@@ -40,7 +46,10 @@ export function Threads({
 
   return (
     <View style={{ gap: 8 }}>
-      <View style={{ flexDirection: "row", justifyContent: "space-between", paddingHorizontal: 4 }}>
+      <View
+        ref={ref}
+        style={{ flexDirection: "row", justifyContent: "space-between", paddingHorizontal: 4 }}
+      >
         <T weight="medium" size={14} accessibilityRole="header">
           Threads
         </T>
@@ -130,12 +139,12 @@ export function Threads({
                   style={{ paddingHorizontal: 12, gap: 4, marginRight: 10 }}
                   hitSlop={6}
                   accessibilityRole="button"
-                  accessibilityLabel={`Enter ${thread.title}`}
+                  accessibilityLabel={`${entering === thread.threadId ? "Entering" : "Enter"} ${thread.title}`}
                   accessibilityHint="The call goes on with this thread only."
-                  disabled={entering !== undefined}
+                  disabled={entering !== undefined || ending}
                   onPress={() => onEnter(thread.threadId)}
                 >
-                  <T weight="medium" size={14}>
+                  <T weight="medium" size={14} maxFontSizeMultiplier={BUTTON_TEXT_SCALE}>
                     {entering === thread.threadId ? "Entering…" : "Enter"}
                   </T>
                   <IconArrowRight size={14} color={theme.foreground} />

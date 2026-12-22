@@ -2,13 +2,16 @@ import { type HarkApi, PHASE_LABEL, toolLabel } from "@hark/core";
 import { useCall, useGateway } from "@hark/core/react";
 import { IconPhone, IconSettings } from "@tabler/icons-react-native";
 import * as Haptics from "expo-haptics";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
+  AccessibilityInfo,
   Alert,
   AppState,
+  type HostInstance,
   KeyboardAvoidingView,
   Platform,
   ScrollView,
+  type ScrollViewInstance,
   useWindowDimensions,
   View,
 } from "react-native";
@@ -83,8 +86,7 @@ export function HomeScreen({
   });
   // The CarPlay screen shows this call, and opening Hark there starts one.
   useCarPlay(gateway, call);
-  /** The thread this phone's call is inside. */
-  const focus = (call.inCall && gateway.focus) || null;
+  const { focus } = call;
   const connected = gateway.connection === "connected";
   const signedIn = gateway.snapshot?.environment.signedIn ?? false;
   const host = gateway.snapshot?.environment.origin
@@ -101,6 +103,24 @@ export function HomeScreen({
     return () => subscription.remove();
   }, [refresh]);
 
+  // Entering or leaving with a button takes the button off the screen: VoiceOver goes on from what
+  // took its place, not from the top.
+  const place = useRef<HostInstance>(null);
+  const pressed = useRef(false);
+  const insideId = focus?.threadId;
+  useEffect(() => {
+    if (pressed.current && place.current)
+      AccessibilityInfo.sendAccessibilityEvent(place.current, "focus");
+    pressed.current = false;
+  }, [insideId]);
+
+  // Notices are at the top: an error that answers a tap further down must be seen.
+  const scroll = useRef<ScrollViewInstance>(null);
+  const lastError = gateway.notices.filter((notice) => notice.level === "error").at(-1)?.id;
+  useEffect(() => {
+    if (lastError !== undefined) scroll.current?.scrollTo({ y: 0 });
+  }, [lastError]);
+
   const phaseText =
     call.phase === "idle"
       ? null
@@ -116,8 +136,8 @@ export function HomeScreen({
         ? " · this thread only"
         : " · all threads";
 
-  /** On its side, the phone has less room for the voice column once the thread bar shows. */
-  const tight = landscape && focus !== null;
+  /** On its side, a phone has little room for the voice column once the thread bar shows. */
+  const tight = landscape && height < 500 && focus !== null;
 
   const notices = <Notices notices={gateway.notices} onDismiss={gateway.dismiss} />;
   const voice = (
@@ -138,7 +158,7 @@ export function HomeScreen({
       {call.inCall ? (
         prefs.showCaptions && (
           <View style={{ minHeight: landscape ? undefined : 64, gap: 6, width: "100%" }}>
-            {call.captions.map((caption, index) => (
+            {(tight ? call.captions.slice(-1) : call.captions).map((caption, index) => (
               <T
                 key={index}
                 size={16}
@@ -208,16 +228,19 @@ export function HomeScreen({
         <ThreadMessage focus={focus} waiting={gateway.inbox.length} />
       ) : (
         <Threads
+          ref={place}
           threads={gateway.threads}
           onEnter={
-            call.inCall && call.phase !== "connecting" && gateway.focus !== undefined
+            call.canEnter
               ? (threadId) => {
+                  pressed.current = true;
                   void Haptics.selectionAsync();
                   void call.enterThread(threadId);
                 }
               : undefined
           }
           entering={call.movingTo}
+          ending={call.ending}
         />
       )}
 
@@ -297,9 +320,11 @@ export function HomeScreen({
 
       {focus && (
         <ThreadBar
+          ref={place}
           focus={focus}
-          leaving={call.movingTo !== undefined}
+          disabled={call.movingTo !== undefined || call.ending}
           onLeave={() => {
+            pressed.current = true;
             void Haptics.selectionAsync();
             void call.leaveThread();
           }}
@@ -313,6 +338,7 @@ export function HomeScreen({
         {landscape ? (
           <View style={{ flex: 1, flexDirection: "row" }}>
             <ScrollView
+              ref={scroll}
               style={{ flex: 1, borderRightWidth: 1, borderRightColor: theme.border }}
               contentContainerStyle={{ padding: 16, gap: 16 }}
               keyboardShouldPersistTaps="handled"
@@ -330,6 +356,7 @@ export function HomeScreen({
           </View>
         ) : (
           <ScrollView
+            ref={scroll}
             contentContainerStyle={{ padding: 16, gap: 20, paddingBottom: 32 }}
             keyboardShouldPersistTaps="handled"
           >
