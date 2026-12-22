@@ -28,6 +28,10 @@ Ask “Which threads need my input?” Hark checks your T3 Code workspace and re
 
 ## What's new in the beta
 
+**December 22, 2026 · Desktop and gateway 0.3.0**
+
+- **Talk with one thread.** Say “Open the login thread”, or press **Enter** next to it, and the call is with that thread alone until you leave. See [Talk with one thread](#talk-with-one-thread).
+
 **December 15, 2026 · Desktop and gateway 0.2.1 · iOS 1.0 (8) · T3 Code 0.1.16**
 
 - **Personalize Hark by voice.** Say “Remember to answer in French and give me the result first.” Hark asks before saving. You can also [edit the shared prompt](#personalize-hark) on your phone or the host computer.
@@ -229,10 +233,21 @@ Scan the QR code with the phone's camera to use the web app, or with the Hark mo
 | “What needs my attention?”                              | Hark checks current thread status and pending questions.                                            |
 | “In Website, start a thread to fix the login redirect.” | Hark sends a brief to a new T3 Code thread.                                                         |
 | “Ask the login thread to add a regression test.”        | Hark sends a follow-up to the existing thread.                                                      |
+| “Open the login thread.”                                | The call goes into that thread. Say “That's all” to come back to all of them.                       |
 | “Stop the migration thread.”                            | Hark requests a normal stop. Say “Hang up” to end the call instead.                                 |
 | “Which machines are connected?”                         | Hark checks linked T3 Code environments. Ask for a status update when work runs on another machine. |
 
 Hark announces when a local thread you started or messaged finishes, fails or asks a question. If you’re away, you hear the updates at the start of the next call. In the browser, <kbd>Space</kbd> mutes and <kbd>Esc</kbd> hangs up.
+
+### Talk with one thread
+
+During a call, press **Enter** next to a thread, or say “Open the login thread”. From then on:
+
+- What you say or type goes to that thread, in your words, without the hesitations. Hark adds nothing to it.
+- You hear that thread's answers and questions. Updates from other threads wait, and Hark tells you about them when you leave.
+- “That's all” or “We're done” leaves the thread, as do **All threads** and `Esc`. The call goes on. “Hang up” ends the call from anywhere.
+
+A sub-agent's thread, or one on another machine, can't be entered. On the iPhone you can go in and out by voice; the buttons are in the web and desktop apps for now.
 
 ### Personalize Hark
 

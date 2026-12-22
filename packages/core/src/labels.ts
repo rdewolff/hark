@@ -21,6 +21,8 @@ export const PHASE_LABEL: Record<CallPhase, string> = {
 };
 
 const TOOL_LABELS: Record<string, string> = {
+  hark_enter_thread: "Entering a thread",
+  hark_leave_thread: "Leaving the thread",
   hark_prompt_read: "Reading your base prompt",
   hark_prompt_update: "Saving your base prompt",
   t3_thread_force_stop: "Force stopping a thread",

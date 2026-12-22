@@ -18,10 +18,11 @@ import {
   fakeT3Home,
   startFakeOpenAI,
   startFakeT3,
+  textResult,
   TOKEN,
 } from "../../gateway/test/fakes.ts";
 
-export { type FakeOpenAI, type FakeT3, startFakeOpenAI, startFakeT3, TOKEN };
+export { type FakeOpenAI, type FakeT3, startFakeOpenAI, startFakeT3, textResult, TOKEN };
 
 // No trailing separator: on Windows `"C:\app\"` would escape its own closing quote.
 const appDir = resolve(fileURLToPath(new URL("..", import.meta.url)));

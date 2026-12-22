@@ -4,7 +4,13 @@
 import { readFileSync } from "node:fs";
 
 import { MAX_STEPS as TURN_STEPS, turnInput } from "../../apps/gateway/src/brain.ts";
-import { backendPrompt, turnPrompt } from "../../apps/gateway/src/prompts.ts";
+import {
+  ENTER_THREAD,
+  enteredResult,
+  LEAVE_THREAD,
+  leftResult,
+} from "../../apps/gateway/src/focus.ts";
+import { backendPrompt, threadPrompt, turnPrompt } from "../../apps/gateway/src/prompts.ts";
 import type { McpTool } from "../../apps/gateway/src/t3.ts";
 import {
   type BackendTool,
@@ -14,8 +20,9 @@ import {
   DEFAULT_DIRECT,
   DEFAULT_HIDDEN,
   type FunctionTool,
+  threadTools,
 } from "../../apps/gateway/src/tools.ts";
-import { CASES, type EvalCase, TURN_BACKGROUND } from "./cases.ts";
+import { CASES, ENTERED, type EvalCase, TURN_BACKGROUND } from "./cases.ts";
 
 const T3_TOOLS = JSON.parse(
   readFileSync(new URL("../fixtures/t3-tools-0.1.16.json", import.meta.url), "utf8"),
@@ -25,21 +32,29 @@ const POLICY = {
   hidden: DEFAULT_HIDDEN,
   confirm: DEFAULT_CONFIRM,
 };
-/** What each mode offers the model: a turn has no call to hang up. */
+/** What each mode offers the model: a turn has no call to hang up, a thread only itself. */
 const TOOLS: Record<Mode, BackendTool[]> = {
   call: backendTools(voiceTools(T3_TOOLS, "auto"), POLICY),
-  turn: backendTools(voiceTools(T3_TOOLS, "auto"), POLICY, { endCall: false }),
+  thread: threadTools(voiceTools(T3_TOOLS, "auto"), POLICY),
+  turn: backendTools(voiceTools(T3_TOOLS, "auto"), POLICY, { inCall: false }),
+};
+const PROMPTS: Record<Mode, string> = {
+  call: backendPrompt(null),
+  thread: threadPrompt(null),
+  turn: turnPrompt(null),
 };
 const NAMES: Record<Mode, Set<string>> = {
-  call: functionNames(TOOLS.call),
+  // A call goes in and out of threads, so a case may name the tools of both.
+  call: new Set([...functionNames(TOOLS.call), ...functionNames(TOOLS.thread)]),
+  thread: new Set([...functionNames(TOOLS.call), ...functionNames(TOOLS.thread)]),
   turn: functionNames(TOOLS.turn),
 };
 const MODEL = process.env.HARK_EVAL_MODEL ?? "gpt-6-luna";
 const BASE = process.env.OPENAI_BASE_URL ?? "https://api.openai.com/v1";
 /** A call's backend gets a few steps per delegation; a turn as many as the gateway gives it. */
-const MAX_STEPS: Record<Mode, number> = { call: 5, turn: TURN_STEPS };
+const MAX_STEPS: Record<Mode, number> = { call: 5, thread: 5, turn: TURN_STEPS };
 
-type Mode = "call" | "turn";
+type Mode = NonNullable<EvalCase["mode"]>;
 
 interface Call {
   name: string;
@@ -105,7 +120,7 @@ async function respond(
 
 /** The first input, as the gateway builds it for this mode. */
 function firstInput(c: EvalCase): unknown {
-  if ((c.mode ?? "call") === "call")
+  if (c.mode !== "turn")
     return c.conversation.map((turn) => ({ role: turn.role, content: turn.text }));
   const request = c.conversation.at(-1)!;
   const history = c.conversation
@@ -115,14 +130,14 @@ function firstInput(c: EvalCase): unknown {
 }
 
 async function run(c: EvalCase): Promise<{ calls: Call[]; reply: string }> {
-  const mode = c.mode ?? "call";
+  let mode = c.mode ?? "call";
   const calls: Call[] = [];
   let input = firstInput(c);
   let previous: string | undefined;
   for (let step = 0; step < MAX_STEPS[mode]; step += 1) {
     const result = await respond({
       model: MODEL,
-      instructions: mode === "turn" ? turnPrompt(null) : backendPrompt(null),
+      instructions: PROMPTS[mode],
       tools: TOOLS[mode],
       reasoning: { effort: "low" },
       input,
@@ -144,10 +159,17 @@ async function run(c: EvalCase): Promise<{ calls: Call[]; reply: string }> {
     input = pending.map((item) => {
       const args = JSON.parse(item.arguments || "{}") as Record<string, unknown>;
       calls.push({ name: item.name, args });
-      const output =
-        item.name === "end_call"
-          ? "The call ends in a few seconds. Say a very short goodbye and nothing else."
-          : JSON.stringify(c.results?.[item.name] ?? {});
+      let output = JSON.stringify(c.results?.[item.name] ?? {});
+      if (item.name === "end_call")
+        output = "The call ends in a few seconds. Say a very short goodbye and nothing else.";
+      // As the gateway does: the next response has the instructions and tools of where the call is.
+      else if (item.name === ENTER_THREAD) {
+        mode = "thread";
+        output = enteredResult(ENTERED);
+      } else if (item.name === LEAVE_THREAD) {
+        mode = "call";
+        output = leftResult();
+      }
       return { type: "function_call_output", call_id: item.call_id, output };
     });
   }
@@ -156,12 +178,12 @@ async function run(c: EvalCase): Promise<{ calls: Call[]; reply: string }> {
 
 function dryRun(): number {
   let problems = 0;
-  for (const mode of ["call", "turn"] as const) {
+  for (const mode of ["call", "thread", "turn"] as const) {
     const direct = TOOLS[mode]
       .filter((tool): tool is FunctionTool => tool.type === "function" && !tool.defer_loading)
       .map((tool) => tool.name);
     console.log(
-      `${mode}: ${T3_TOOLS.length} T3 tools → ${NAMES[mode].size} functions (${direct.length} direct, ${NAMES[mode].size - direct.length} deferred)`,
+      `${mode}: ${T3_TOOLS.length} T3 tools → ${functionNames(TOOLS[mode]).size} functions (${direct.length} direct, ${functionNames(TOOLS[mode]).size - direct.length} deferred)`,
     );
   }
   for (const name of DEFAULT_DIRECT) {

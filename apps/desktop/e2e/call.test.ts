@@ -1,3 +1,5 @@
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import type { Page } from "playwright-core";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
@@ -9,6 +11,7 @@ import {
   prepareHome,
   startFakeOpenAI,
   startFakeT3,
+  textResult,
 } from "./harness.ts";
 
 let openai: FakeOpenAI;
@@ -168,5 +171,68 @@ describe("a call in the app", () => {
       return { inCall: shell.calls.inCall, awake: shell.sleep.active };
     });
     expect(after).toEqual({ inCall: false, awake: false });
+  });
+
+  it("goes into one thread and back out, with Esc going up one level at a time", async () => {
+    const at = new Date().toISOString();
+    const thread = (threadId: string, title: string) => ({
+      threadId,
+      title,
+      project: "Website",
+      link: `https://app.t3.codes/threads/x/${threadId}`,
+      status: "completed",
+      updatedAt: at,
+    });
+    t3.handlers.t3_thread_read = (args) =>
+      textResult({
+        thread: { ...thread(String(args.threadId), "Fix the login bug"), projectId: "p1" },
+        items: [{ position: 1, type: "assistant_message", text: "The cookie had expired." }],
+      });
+    const home = await prepareHome({ openai, t3 });
+    writeFileSync(
+      join(home.home, "state.json"),
+      JSON.stringify({
+        watch: { t1: thread("t1", "Fix the login bug"), t2: thread("t2", "Dark mode") },
+      }),
+    );
+    running = await launch(home);
+    const app = running;
+    const { page } = app;
+    openai.answer = async (offer) => answerWith(await openPeer(app), offer);
+
+    // Rows only link to T3 Code until there is a call to take into a thread.
+    const enter = page.getByRole("button", { name: "Enter Fix the login bug" });
+    await page.getByText("Fix the login bug").waitFor();
+    expect(await enter.count()).toBe(0);
+    await page.getByRole("button", { name: "Start a voice call" }).click();
+    await page.getByText("· all threads").waitFor();
+    openai.emit({ type: "session.started", event_id: "e_started" });
+
+    await enter.click();
+    await page.getByText("· this thread only").waitFor();
+    await page.getByRole("region", { name: "Inside the thread Fix the login bug" }).waitFor();
+    await page.getByText("The cookie had expired.").waitFor();
+    await page.getByPlaceholder("Message this thread…").waitFor();
+    expect(await page.getByText("Dark mode").count()).toBe(0);
+    const update = openai.received.find((event) => event.type === "session.update") as any;
+    expect(update.session.delegation.responses.instructions).toContain("one thread of T3 Code");
+
+    // Space still mutes: entering did not leave the keyboard on a button.
+    await page.keyboard.press("Space");
+    await page.getByText("· Muted").waitFor();
+    await page.keyboard.press("Space");
+
+    await page.keyboard.press("Escape");
+    await page.getByText("· all threads").waitFor();
+    await enter.waitFor();
+    expect(await app.app.evaluate(() => (globalThis as any).harkShell().calls.inCall)).toBe(true);
+
+    // The button does the same as Esc.
+    await enter.click();
+    await page.getByRole("button", { name: "All threads" }).click();
+    await page.getByText("· all threads").waitFor();
+
+    await page.keyboard.press("Escape");
+    await page.getByRole("button", { name: "Start a voice call" }).waitFor({ timeout: 20_000 });
   });
 });

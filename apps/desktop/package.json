@@ -1,6 +1,6 @@
 {
   "name": "@hark/desktop",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "private": true,
   "description": "Hark for macOS and Windows: the gateway with a window, a tray icon and an installer.",
   "homepage": "https://github.com/rdewolff/hark#readme",

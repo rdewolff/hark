@@ -17,6 +17,12 @@ export interface ThreadCard {
   updatedAt: string;
 }
 
+/** The one thread a call is inside: the user talks with it alone until they leave. */
+export interface ThreadFocus extends ThreadCard {
+  /** Its last message, or the question it waits on, as plain speech; `null` if it said nothing. */
+  message: string | null;
+}
+
 export type GatewayCallState = "connecting" | "active" | "standby" | "closing" | "closed";
 
 export interface InboxItem {
@@ -41,7 +47,9 @@ export type HubEvent =
       /** Lets a client word the notice for its reader (`describeNotice`); `text` is the fallback. */
       code?: NoticeCode;
     }
-  | { type: "inbox"; inbox: InboxItem[] };
+  | { type: "inbox"; inbox: InboxItem[] }
+  /** The call went into a thread, that thread changed, or the call is back to all of them. */
+  | { type: "focus"; focus: ThreadFocus | null };
 
 /** Codes a notice may carry. */
 export type NoticeCode =
@@ -75,6 +83,11 @@ export interface GatewaySnapshot {
   call: { callId: string; state: string; startedAt: string } | null;
   threads: ThreadCard[];
   inbox: InboxItem[];
+  /**
+   * The thread the call is inside, `null` when it is about all of them. Absent on a gateway that
+   * cannot enter one (before 0.3.0).
+   */
+  focus?: ThreadFocus | null;
   minutesToday: number;
 }
 
@@ -88,6 +101,8 @@ export type ErrorCode =
   | "no_speech"
   /** OpenAI failed a turn for another reason than the key or the quota. */
   | "turn_failed"
+  /** The call could not enter the thread, or leave it: it is still where it was. */
+  | "move_failed"
   | "unauthorized"
   | "invalid_code"
   | "rate_limited"

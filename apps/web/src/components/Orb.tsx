@@ -27,20 +27,24 @@ function readColors() {
 
 /**
  * A ring that answers to the call: it swells with the levels, sky while you speak and in the
- * primary hue while Hark speaks, with a turning arc while T3 Code works. Draws at 30 fps during a
- * call and not at all otherwise.
+ * primary hue while Hark speaks, with a turning arc while T3 Code works. Inside a thread it is
+ * smaller and held by a second ring. Draws at 30 fps during a call and not at all otherwise.
  */
 export function Orb({
   phase,
   levels,
+  inside = false,
 }: {
   phase: CallPhase | "idle";
   levels: () => { mic: number; voice: number };
+  inside?: boolean;
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const reduced = usePrefersReducedMotion();
   const phaseRef = useRef(phase);
   phaseRef.current = phase;
+  /** How far the orb is into a thread, 0 to 1: it eases between the two sizes. */
+  const depth = useRef(inside ? 1 : 0);
   const [bar, setBar] = useState(0);
   const active = phase !== "idle" && phase !== "closed";
 
@@ -65,7 +69,9 @@ export function Orb({
       const live = current !== "idle" && current !== "closed";
       const { mic, voice } = live ? levels() : { mic: 0, voice: 0 };
       const c = SIZE / 2;
-      const base = SIZE * 0.32;
+      const target = inside ? 1 : 0;
+      depth.current = reduced ? target : depth.current + (target - depth.current) * 0.22;
+      const base = SIZE * (0.32 - 0.07 * depth.current);
       const speaker = voice > mic ? "voice" : "user";
       const level = Math.max(mic, voice);
       const color = !live
@@ -74,6 +80,16 @@ export function Orb({
           ? colors.voice
           : colors.user;
       ctx.clearRect(0, 0, SIZE, SIZE);
+
+      // The thread around the conversation
+      if (live && depth.current > 0.02) {
+        ctx.globalAlpha = 0.9 * depth.current;
+        ctx.strokeStyle = colors.idle;
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.arc(c, c, SIZE * 0.45, 0, Math.PI * 2);
+        ctx.stroke();
+      }
 
       // Glow
       const radius = base + level * SIZE * 0.1;
@@ -142,7 +158,7 @@ export function Orb({
       if (barTimer) clearInterval(barTimer);
       scheme.removeEventListener("change", onScheme);
     };
-  }, [active, reduced, levels, phase]);
+  }, [active, reduced, levels, phase, inside]);
 
   return (
     <div className="flex flex-col items-center gap-3">

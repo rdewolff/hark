@@ -120,6 +120,11 @@ export class HarkApi {
     return this.request("POST", `/v1/calls/${encodeURIComponent(callId)}/text`, { text });
   }
 
+  /** Takes the call into one thread, or back to all of them (`null`). */
+  focus(callId: string, threadId: string | null): Promise<void> {
+    return this.request("PUT", `/v1/calls/${encodeURIComponent(callId)}/focus`, { threadId });
+  }
+
   endCall(callId: string): Promise<void> {
     return this.request("DELETE", `/v1/calls/${encodeURIComponent(callId)}`);
   }

@@ -51,7 +51,7 @@ describe("backendTools", () => {
   });
 
   it("leaves end_call out for turns", () => {
-    const names = backendTools(SAMPLE_TOOLS, policy, { endCall: false }).flatMap((tool) =>
+    const names = backendTools(SAMPLE_TOOLS, policy, { inCall: false }).flatMap((tool) =>
       tool.type === "function" ? [tool.name] : [],
     );
     expect(names).not.toContain("end_call");

@@ -48,6 +48,7 @@ export type {
   HubEvent,
   InboxItem,
   ThreadCard,
+  ThreadFocus,
 } from "./wire.ts";
 export { BASE_PROMPT_LIMIT, type BasePrompt } from "./wire.ts";
 export type { TurnAudioType, TurnResult } from "./wire.ts";

@@ -260,6 +260,15 @@ export function createApp(gateway: Gateway, options: AppOptions = {}): Hono<Env>
     return c.body(null, 202);
   });
 
+  app.put("/v1/calls/:id/focus", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as { threadId?: unknown };
+    const threadId = body.threadId;
+    if (threadId !== null && (typeof threadId !== "string" || !threadId))
+      return c.json(errorBody("bad_request", "{ threadId } is required; null leaves it."), 400);
+    await gateway.focusCall(c.req.param("id"), threadId);
+    return c.body(null, 204);
+  });
+
   app.delete("/v1/calls/:id", (c) => {
     // Accepted at once; `call` events report when the close is confirmed.
     void gateway.endCall(c.req.param("id")).catch(() => {});
@@ -339,6 +348,7 @@ export function createApp(gateway: Gateway, options: AppOptions = {}): Hono<Env>
         snapshot.call
           ? { type: "call", callId: snapshot.call.callId, state: snapshot.call.state as never }
           : { type: "call", callId: null, state: "closed" },
+        { type: "focus", focus: snapshot.focus ?? null },
       );
       const endAt = Date.now() + (options.streamMaxMs ?? 10 * 60_000);
       let aborted = false;
