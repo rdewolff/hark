@@ -107,15 +107,26 @@ export function Workspace({
   api,
   onUnpair,
   desktop: chrome,
+  remoteOrigin,
+  remoteSettingsOpen,
+  onUnauthorized,
+  onSettings,
 }: {
   api: HarkApi;
   onUnpair?: () => void;
   desktop?: DesktopChrome;
+  remoteOrigin?: string;
+  remoteSettingsOpen?: boolean;
+  onUnauthorized?: () => void;
+  onSettings?: () => void;
 }) {
-  const gateway = useGateway(api, { onUnauthorized: onUnpair ?? noop, app: Boolean(chrome) });
-  const call = useBrowserCall(gateway, chrome ? desktop : null);
+  const gateway = useGateway(api, {
+    onUnauthorized: onUnauthorized ?? onUnpair ?? noop,
+    app: Boolean(chrome),
+  });
+  const call = useBrowserCall(gateway, chrome || remoteOrigin ? desktop : null);
   const { inCall, toggleMute, hangUp } = call;
-  const covered = chrome?.covered ?? false;
+  const covered = chrome?.covered ?? remoteSettingsOpen ?? false;
   const inApp = Boolean(chrome);
 
   useEffect(() => {
@@ -191,11 +202,18 @@ export function Workspace({
             </Button>
           </div>
         ) : (
-          <EnvironmentChip
-            origin={gateway.snapshot?.environment.origin ?? null}
-            connection={gateway.connection}
-            signedIn={gateway.snapshot?.environment.signedIn ?? false}
-          />
+          <div className="flex items-center gap-1">
+            <EnvironmentChip
+              origin={remoteOrigin ?? gateway.snapshot?.environment.origin ?? null}
+              connection={gateway.connection}
+              signedIn={gateway.snapshot?.environment.signedIn ?? false}
+            />
+            {onSettings && (
+              <Button variant="ghost-muted" size="icon" aria-label="Settings" onClick={onSettings}>
+                <Settings />
+              </Button>
+            )}
+          </div>
         )}
       </header>
 

@@ -11,7 +11,11 @@ export function toGatewayRequest(request: Request): Request | null {
   if (url.host !== "app") return null;
   const headers = new Headers(request.headers);
   for (const name of STRIPPED) headers.delete(name);
-  const init: RequestInit & { duplex?: "half" } = { method: request.method, headers };
+  const init: RequestInit & { duplex?: "half" } = {
+    method: request.method,
+    headers,
+    signal: request.signal,
+  };
   if (request.method !== "GET" && request.method !== "HEAD") {
     init.body = request.body;
     init.duplex = "half";

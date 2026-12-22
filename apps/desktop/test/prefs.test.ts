@@ -32,6 +32,13 @@ describe("desktop.json", () => {
     });
   });
 
+  it("keeps the Dock icon visible unless desktop.json explicitly turns it off", () => {
+    expect(defaultPrefs("darwin").showInDock).toBe(true);
+    expect(parsePrefs({ version: 1 }, "darwin").showInDock).toBe(true);
+    expect(parsePrefs({ showInDock: "false" }, "darwin").showInDock).toBe(true);
+    expect(parsePrefs({ showInDock: false }, "darwin").showInDock).toBe(false);
+  });
+
   it("applies only what the page may change", () => {
     const next = applyPatch(defaultPrefs("win32"), {
       launchAtLogin: true,

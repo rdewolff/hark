@@ -7,7 +7,7 @@ import type { CallPhase } from "./call.ts";
 export type MicrophoneStatus = "granted" | "denied" | "not-determined" | "restricted" | "unknown";
 
 export type BootState =
-  | { state: "running" }
+  | { state: "running"; remoteOrigin?: string }
   | {
       state: "blocked";
       reason: "other_gateway";
@@ -23,6 +23,8 @@ export interface DesktopPrefs {
   /** Set by the Finish screen. Until then every setup step is shown, the microphone step included. */
   setupCompleted: boolean;
   launchAtLogin: boolean;
+  /** Whether Hark appears in the macOS Dock. */
+  showInDock: boolean;
   /** Electron accelerators; `null` turns a shortcut off. */
   shortcuts: { call: string | null; mute: string | null };
   /** Whether each accelerator is currently registered; false means another app holds it. */
@@ -37,7 +39,7 @@ export type UpdateState =
   | { status: "error"; message: string; checkedAt: string | null };
 
 export type CallCommand = "start" | "hang-up" | "toggle-mute";
-export type DesktopView = "main" | "settings" | "pair-phone";
+export type DesktopView = "main" | "settings" | "settings-t3" | "settings-about" | "pair-phone";
 
 export interface DesktopBridge {
   platform: "darwin" | "win32";

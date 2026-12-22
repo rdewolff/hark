@@ -65,7 +65,7 @@ private func coreSource(_ file: String) throws -> String {
   }
 
   @Test func wordsWhatOnlyTheWatchMeets() {
-    #expect(Problem.notPaired.text(.cli) == "Open Hark on your iPhone and pair it.")
+    #expect(Problem.notPaired.text(.cli) == "Pair Hark on your iPhone and allow voice in Settings → Privacy.")
     #expect(Problem.gateway(GatewayError(code: "no_speech", message: "", status: 422)).text(.cli).contains("didn't catch"))
     #expect(Problem.gateway(GatewayError(code: "unauthorized", message: "", status: 401)).text(.cli).contains("`hark pair`"))
     #expect(Problem.gateway(GatewayError(code: "unauthorized", message: "", status: 401)).text(.appRemote).contains("Hark on the computer"))

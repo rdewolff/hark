@@ -80,7 +80,7 @@ export async function answer(
         deps.endpoint,
         {
           model: backend.model,
-          instructions: turnPrompt(instructions.backend),
+          instructions: turnPrompt(instructions.base, instructions.backend),
           reasoning: { effort: backend.reasoningEffort },
           tools: deps.tools,
           tool_choice: "auto",

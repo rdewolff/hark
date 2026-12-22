@@ -1,3 +1,4 @@
+import { BASE_PROMPT_LIMIT } from "@hark/core/wire";
 import type { Config } from "./state.ts";
 import { type McpCallResult, type McpTool, resultText, T3AuthError } from "./t3.ts";
 
@@ -21,6 +22,8 @@ export const DEFAULT_DIRECT = [
  * files the voice cannot provide. Names ending in `*` are prefixes.
  */
 export const DEFAULT_HIDDEN = [
+  "t3_environment_link",
+  "t3_thread_handoff",
   "delegate_task",
   "task_status",
   "task_cancel",
@@ -41,13 +44,68 @@ export const DEFAULT_HIDDEN = [
 
 /** Run only after the user said yes out loud. `tool:action` matches `arguments.action`. */
 export const DEFAULT_CONFIRM = [
+  "t3_thread_force_stop",
+  "t3_mcp_server_update",
   "t3_project_delete",
   "pull_request_merge",
   "delete_scheduled_task",
   "t3_environment_unlink",
 ];
 
+/** Hark handles these locally. A server cannot replace their schemas. */
+const promptTools: McpTool[] = [
+  {
+    name: "hark_prompt_read",
+    description: "Read Hark's shared custom base prompt and revision. Empty means default.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "hark_prompt_update",
+    description:
+      "Replace Hark's shared base prompt for future calls and voice messages. Read first. Preserve unrelated preferences. Empty string resets it. After explicit approval, pass only confirm=true to apply the pending edit.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        base: { type: "string", maxLength: BASE_PROMPT_LIMIT },
+        revision: { type: "string" },
+        confirm: { type: "boolean" },
+      },
+      additionalProperties: false,
+    },
+  },
+];
+
+/**
+ * Marked as writing because some of their actions do, but they also read, which a read-only sign-in
+ * may do. T3 refuses it the actions that write.
+ */
+const READS_TOO = ["t3_thread_read", "t3_pending_request", "t3_queue", "t3_workflow"];
+
+export function voiceTools(tools: McpTool[], access?: string | null): McpTool[] {
+  return [
+    ...promptTools,
+    ...tools.filter(({ name, annotations }) => {
+      if (name.startsWith("hark_")) return false;
+      if (
+        access !== "full-access" &&
+        ["t3_mcp_server_update", "t3_environment_unlink"].includes(name)
+      )
+        return false;
+      if (
+        access === "read-only" &&
+        !READS_TOO.includes(name) &&
+        (annotations?.readOnlyHint === false || name === "t3_thread_force_stop")
+      )
+        return false;
+      // These T3 tools require an agent inside a thread, even with full access.
+      return !name.startsWith("pull_request_") && name !== "ci_logs" && name !== "ci_rerun";
+    }),
+  ];
+}
+
 export const END_CALL = "end_call";
+/** How a proposed edit of the base prompt starts, as a confirm gate's key. */
+const PROMPT_EDIT = "hark_prompt_update ";
 export const OUTPUT_LIMIT = 8_000;
 
 export interface ToolPolicy {
@@ -145,6 +203,8 @@ export function needsConfirmation(
   name: string,
   args: Record<string, unknown>,
 ): boolean {
+  if (name === "hark_prompt_update" || (name === "comment_on_issue" && args.audience === "public"))
+    return true;
   return confirm.some((entry) => {
     const [tool, action] = entry.split(":");
     if (tool !== name) return false;
@@ -194,38 +254,81 @@ export interface ToolCall {
  * call runs only after the user has been asked and has answered.
  */
 export interface ConfirmGate {
+  pending(): Iterable<string>;
   /** True once for a call that was refused and then answered by the user; the answer is used up. */
   confirmed(key: string): boolean;
   /** Records that this call was refused just now, so the user must be asked. */
   refused(key: string): void;
 }
 
+/** Only the latest draft of the base prompt can be confirmed: it replaces the one before. */
+function dropOlderDraft(
+  refused: { keys(): Iterable<string>; delete(key: string): unknown },
+  key: string,
+) {
+  if (!key.startsWith(PROMPT_EDIT)) return;
+  for (const previous of refused.keys())
+    if (previous.startsWith(PROMPT_EDIT)) refused.delete(previous);
+}
+
+interface Refusal {
+  at: number;
+  /** The voice took a turn since: the question was asked. */
+  asked: boolean;
+  /** When the user last spoke in answer to it. */
+  answeredAt: number | null;
+  /** The voice spoke after the answer, so the user's next turn is about something else. */
+  settled: boolean;
+}
+
 /**
  * The gate of a call. A refusal is answered when the voice spoke after it (asking) and the user then
  * began a new turn (answering). A late transcript of the request, or the model retrying, never counts.
+ * The answer holds while the user goes on ("yes", a pause, "go ahead") and while the voice
+ * acknowledges it, which it often does before the backend acts. It is gone at the user's next turn
+ * after that: an old "no" must not let the action through later.
  */
 export class CallGate implements ConfirmGate {
-  private readonly refusals = new Map<string, number>();
-  private readonly answeredSince: (at: number) => boolean;
+  private readonly refusals = new Map<string, Refusal>();
   private readonly now: () => number;
 
-  /** `answeredSince(at)`: the voice asked after `at` (ms), then the user took a new turn. */
-  constructor(answeredSince: (at: number) => boolean, now: () => number = Date.now) {
-    this.answeredSince = answeredSince;
+  constructor(now: () => number = Date.now) {
     this.now = now;
   }
 
+  /** The user or the voice began a turn. */
+  turn(role: "user" | "assistant"): void {
+    for (const [key, refusal] of this.refusals) {
+      const answered = refusal.answeredAt !== null;
+      if (role === "assistant") {
+        if (answered) refusal.settled = true;
+        else refusal.asked = true;
+      } else if (refusal.settled) this.refusals.delete(key);
+      else if (refusal.asked) refusal.answeredAt = this.now();
+    }
+  }
+
+  pending() {
+    return this.refusals.keys();
+  }
+
   confirmed(key: string): boolean {
-    const at = this.refusals.get(key);
-    if (at === undefined || !this.answeredSince(at)) return false;
+    const refusal = this.refusals.get(key);
+    if (!refusal || refusal.answeredAt === null) return false;
+    if (refusal.answeredAt - refusal.at > TURN_REFUSAL_TTL_MS) return false;
+    if (this.now() - refusal.answeredAt > ANSWER_TTL_MS) return false;
     this.refusals.delete(key);
     return true;
   }
 
   refused(key: string): void {
-    this.refusals.set(key, this.now());
+    dropOlderDraft(this.refusals, key);
+    this.refusals.set(key, { at: this.now(), asked: false, answeredAt: null, settled: false });
   }
 }
+
+/** How long after the user's answer in a call the backend may act on it. */
+export const ANSWER_TTL_MS = 30_000;
 
 /** How long the question a turn's reply asked waits for the request that answers it. */
 export const TURN_REFUSAL_TTL_MS = 5 * 60_000;
@@ -275,11 +378,16 @@ export class TurnConfirm implements ConfirmGate {
     this.answerable = answerable;
   }
 
+  pending() {
+    return this.answerable.keys();
+  }
+
   confirmed(key: string): boolean {
     return this.answerable.delete(key);
   }
 
   refused(key: string): void {
+    dropOlderDraft(this.refusals, key);
     this.refusals.add(key);
   }
 }
@@ -324,12 +432,40 @@ export class ToolRunner {
       return JSON.stringify({ error: `${call.name} is not available to voice.` });
     }
 
+    // A watch reply has no model history of the previous tool arguments. Reuse the
+    // exact proposal from this device's gate, never a regenerated approximation.
+    const confirmingPrompt = call.name === "hark_prompt_update" && args.confirm === true;
+    if (confirmingPrompt) {
+      const pending = [...this.deps.gate.pending()].filter((key) => key.startsWith(PROMPT_EDIT));
+      if (pending.length !== 1 || Object.keys(args).length !== 1)
+        return JSON.stringify({
+          error: "No unique pending prompt edit. Read the prompt and propose the change again.",
+        });
+      args = JSON.parse(pending[0]!.slice(PROMPT_EDIT.length));
+    }
+
+    if (
+      call.name === "hark_prompt_update" &&
+      (typeof args.base !== "string" ||
+        args.base.length > BASE_PROMPT_LIMIT ||
+        typeof args.revision !== "string")
+    )
+      return JSON.stringify({
+        error: "Read the base prompt first. Provide its revision and up to 4000 characters.",
+      });
+
     if (needsConfirmation(this.policy.confirm, call.name, args)) {
       const key = `${call.name} ${canonicalArgs(args)}`;
-      if (!this.deps.gate.confirmed(key)) {
+      if (
+        (call.name === "hark_prompt_update" && !confirmingPrompt) ||
+        !this.deps.gate.confirmed(key)
+      ) {
         this.deps.gate.refused(key);
         return JSON.stringify({
-          confirmation_required: `${call.name}: ${summarizeArgs(args)}. Ask the user to confirm, and call it again with the same arguments only after they say yes.`,
+          confirmation_required:
+            call.name === "hark_prompt_update"
+              ? "Summarize the change for all devices, including any removals. Ask for confirmation. Only after a clear yes call hark_prompt_update with just confirm=true."
+              : `${call.name}: ${summarizeArgs(args)}. Ask the user to confirm, and call it again with the same arguments only after they say yes.`,
         });
       }
     }

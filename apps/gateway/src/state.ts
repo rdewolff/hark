@@ -15,7 +15,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { z } from "zod";
 
-export const VERSION = "0.2.0";
+export const VERSION = "0.2.1";
 
 export function harkHome(env: NodeJS.ProcessEnv = process.env): string {
   return env.HARK_HOME ?? join(homedir(), ".hark");
@@ -92,10 +92,11 @@ export const ConfigSchema = z.object({
     .default({ maxCallMinutes: 60, standbyCloseMinutes: 10 }),
   instructions: z
     .object({
+      base: z.string().nullable().default(null),
       live: z.string().nullable().default(null),
       backend: z.string().nullable().default(null),
     })
-    .default({ live: null, backend: null }),
+    .default({ base: null, live: null, backend: null }),
   tools: ToolLists,
   history: z.boolean().default(true),
   /** T3 Code's data folder, when not `T3CODE_HOME` or `~/.t3` (a GUI app sees no shell variables). */

@@ -38,7 +38,8 @@ export function AddressSection({ bridge, admin }: { bridge: DesktopBridge; admin
     <div>
       {publicUrl ? (
         <p className="text-sm">
-          Phones reach this computer at <span className="font-mono">{publicUrl}</span>.
+          Phones reach this computer at <span className="font-mono wrap-anywhere">{publicUrl}</span>
+          .
         </p>
       ) : (
         <Muted>No phone address yet.</Muted>
@@ -53,7 +54,8 @@ export function AddressSection({ bridge, admin }: { bridge: DesktopBridge; admin
           {ts.state === "serving" && ts.url && ts.url !== publicUrl && (
             <>
               <p>
-                Phones reach this computer at <span className="font-mono">{ts.url}</span>.
+                Phones reach this computer at{" "}
+                <span className="font-mono wrap-anywhere">{ts.url}</span>.
               </p>
               <Button className="mt-2" variant="outline" onClick={() => void save(ts.url)}>
                 Use this address
@@ -254,9 +256,10 @@ export function PairPhone({ bridge, admin }: { bridge: DesktopBridge; admin: Adm
         <>
           <img
             src={`data:image/svg+xml;base64,${btoa(pairing.qrSvg)}`}
-            alt={`QR code for ${pairing.url}`}
+            alt={`QR code for ${new URL(pairing.url).origin}`}
             className="size-56 rounded-lg bg-white p-2"
           />
+          <p className="mt-2 select-text break-all text-sm">{new URL(pairing.url).origin}</p>
           <p className="mt-3 font-mono text-xl tracking-[0.2em]" aria-label="Pairing code">
             {formatPairingCode(pairing.code)}
           </p>
@@ -302,90 +305,93 @@ export function PhoneSection({
   const listen = admin.status!.listen;
   const currentPort = listen.address.slice(listen.address.lastIndexOf(":") + 1);
   return (
-    <Section title="Phone">
-      {listen.error && (
-        <div
-          className="mb-3 rounded-lg border border-warning/32 bg-warning-surface px-3 py-2.5 text-sm"
-          role="alert"
-        >
-          <p>
-            {listen.error === "in_use"
-              ? `Port ${currentPort} is used by another program, so phones can't connect.`
-              : listen.error === "denied"
-                ? `Hark isn't allowed to use port ${currentPort}, so phones can't connect.`
-                : `Hark can't listen on ${listen.address} right now, so phones can't connect.`}{" "}
-            Calls on this computer still work.
-          </p>
-          <div className="mt-2 flex flex-wrap items-end gap-2">
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={() => void action.run("retry", () => admin.act((a) => a.retryListen()))}
-            >
-              <Spinner show={action.busy === "retry"} />
-              Try again
-            </Button>
-            <form
-              className="flex items-end gap-2"
-              onSubmit={(event) => {
-                event.preventDefault();
-                const host = listen.address.slice(0, listen.address.lastIndexOf(":"));
-                void action.run("port", () =>
-                  admin.act((a) => a.updateConfig({ listen: `${host}:${port.trim()}` })),
-                );
-              }}
-            >
-              <input
-                aria-label="Port"
-                inputMode="numeric"
-                value={port}
-                onChange={(event) => setPort(event.target.value.replace(/\D/g, ""))}
-                placeholder="Another port"
-                className="h-7 w-28 rounded-lg border border-input bg-background px-2 text-sm dark:bg-input/32"
-              />
-              <Button size="sm" type="submit" disabled={!port}>
-                <Spinner show={action.busy === "port"} />
-                Use it
+    <>
+      <Section title="Connection">
+        {listen.error && (
+          <div
+            className="mb-3 rounded-lg border border-warning/32 bg-warning-surface px-3 py-2.5 text-sm"
+            role="alert"
+          >
+            <p>
+              {listen.error === "in_use"
+                ? `Port ${currentPort} is used by another program, so phones can't connect.`
+                : listen.error === "denied"
+                  ? `Hark isn't allowed to use port ${currentPort}, so phones can't connect.`
+                  : `Hark can't listen on ${listen.address} right now, so phones can't connect.`}{" "}
+              Calls on this computer still work.
+            </p>
+            <div className="mt-2 flex flex-wrap items-end gap-2">
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => void action.run("retry", () => admin.act((a) => a.retryListen()))}
+              >
+                <Spinner show={action.busy === "retry"} />
+                Try again
               </Button>
-            </form>
+              <form
+                className="flex items-end gap-2"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  const host = listen.address.slice(0, listen.address.lastIndexOf(":"));
+                  void action.run("port", () =>
+                    admin.act((a) => a.updateConfig({ listen: `${host}:${port.trim()}` })),
+                  );
+                }}
+              >
+                <input
+                  aria-label="Port"
+                  inputMode="numeric"
+                  value={port}
+                  onChange={(event) => setPort(event.target.value.replace(/\D/g, ""))}
+                  placeholder="Another port"
+                  className="h-7 w-28 rounded-lg border border-input bg-background px-2 text-sm dark:bg-input/32"
+                />
+                <Button size="sm" type="submit" disabled={!port}>
+                  <Spinner show={action.busy === "port"} />
+                  Use it
+                </Button>
+              </form>
+            </div>
+            <ErrorLine error={action.error} />
           </div>
-          <ErrorLine error={action.error} />
-        </div>
-      )}
-      <AddressSection bridge={bridge} admin={admin} />
-      <h3 className="mt-4 text-xs font-medium text-muted-foreground">Paired devices</h3>
-      {devices && devices.length === 0 && <Muted className="mt-1">None yet.</Muted>}
-      <ul className="mt-1 flex flex-col divide-y">
-        {devices?.map((device) => (
-          <li key={device.id} className="flex items-center justify-between gap-2 py-2 text-sm">
-            <span>
-              {device.name}
-              <span className="block text-xs text-muted-foreground">
-                Paired {new Date(device.createdAt).toLocaleDateString()}
-                {device.lastSeenAt
-                  ? `, last seen ${new Date(device.lastSeenAt).toLocaleDateString()}`
-                  : ""}
+        )}
+        <AddressSection bridge={bridge} admin={admin} />
+      </Section>
+      <Section title="Paired devices">
+        {devices && devices.length === 0 && <Muted className="mt-1">None yet.</Muted>}
+        <ul className="mt-1 flex flex-col divide-y">
+          {devices?.map((device) => (
+            <li key={device.id} className="flex items-center justify-between gap-2 py-2 text-sm">
+              <span className="min-w-0 wrap-anywhere">
+                {device.name}
+                <span className="block text-xs text-muted-foreground">
+                  Paired {new Date(device.createdAt).toLocaleDateString()}
+                  {device.lastSeenAt
+                    ? `, last seen ${new Date(device.lastSeenAt).toLocaleDateString()}`
+                    : ""}
+                </span>
               </span>
-            </span>
-            <Button
-              size="sm"
-              variant="ghost-muted"
-              onClick={() =>
-                void action.run(`revoke-${device.id}`, async () => {
-                  await admin.act((a) => a.revokeDevice(device.id));
-                  await load();
-                })
-              }
-            >
-              Revoke
-            </Button>
-          </li>
-        ))}
-      </ul>
-      {!listen.error && <ErrorLine error={action.error} />}
-      <Button className="mt-3" onClick={onPairPhone}>
-        Pair a phone
-      </Button>
-    </Section>
+              <Button
+                size="sm"
+                variant="ghost-muted"
+                onClick={() =>
+                  void action.run(`revoke-${device.id}`, async () => {
+                    await admin.act((a) => a.revokeDevice(device.id));
+                    await load();
+                  })
+                }
+              >
+                Revoke
+              </Button>
+            </li>
+          ))}
+        </ul>
+        {!listen.error && <ErrorLine error={action.error} />}
+        <Button className="mt-3" onClick={onPairPhone}>
+          Pair a phone
+        </Button>
+      </Section>
+    </>
   );
 }

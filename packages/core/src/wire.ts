@@ -264,6 +264,7 @@ export interface PairingCodeResult {
 export interface AdminConfig {
   announce: "mine" | "all";
   history: boolean;
+  instructions: { base: string | null };
   limits: { maxCallMinutes: number; standbyCloseMinutes: number };
   listen: string;
   publicUrl: string | null;

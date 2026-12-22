@@ -21,6 +21,11 @@ export const PHASE_LABEL: Record<CallPhase, string> = {
 };
 
 const TOOL_LABELS: Record<string, string> = {
+  hark_prompt_read: "Reading your base prompt",
+  hark_prompt_update: "Saving your base prompt",
+  t3_thread_force_stop: "Force stopping a thread",
+  t3_environment_links: "Checking linked machines",
+  t3_mcp_servers_read: "Checking integrations",
   t3_thread_launch: "Starting a thread",
   t3_thread_send: "Messaging a thread",
   t3_thread_read: "Reading a thread",

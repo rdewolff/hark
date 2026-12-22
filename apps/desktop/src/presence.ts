@@ -53,7 +53,7 @@ export class Presence {
       },
     });
     this.shortcuts = new Shortcuts(globalShortcut, {
-      call: () => (deps.calls.inCall ? void deps.calls.hangUp() : this.act("call")),
+      call: () => this.act(deps.calls.inCall ? "hang-up" : "call"),
       mute: () => deps.command("toggle-mute"),
     });
     deps.calls.onChange(() => {
@@ -80,7 +80,8 @@ export class Presence {
         else command("start");
         return;
       case "hang-up":
-        void calls.hangUp();
+        if (this.deps.boot.remote) command("hang-up");
+        else void calls.hangUp();
         return;
       case "mute":
         command("toggle-mute");
@@ -103,6 +104,7 @@ export class Presence {
   }
 
   private setupReady(): boolean {
+    if (this.deps.boot.remote) return true;
     const snapshot = this.deps.boot.running?.gateway.snapshot();
     return Boolean(
       this.deps.prefs.get().setupCompleted &&
@@ -134,9 +136,9 @@ export class Presence {
     const view = calls.view();
     const state = trayState({
       blocked: boot.state.state === "blocked",
-      setupComplete: prefs.get().setupCompleted,
-      signedIn: snapshot?.environment.signedIn ?? false,
-      voiceConfigured: snapshot?.voiceConfigured ?? false,
+      setupComplete: Boolean(boot.remote) || prefs.get().setupCompleted,
+      signedIn: snapshot?.environment.signedIn ?? Boolean(boot.remote),
+      voiceConfigured: snapshot?.voiceConfigured ?? Boolean(boot.remote),
       t3Running: this.t3Running,
       waiting: snapshot?.inbox.length ?? 0,
       call: { inCall: calls.inCall, phase: view.phase, muted: view.muted, since: view.since },
@@ -144,7 +146,7 @@ export class Presence {
     this.tray.render(state, {
       now: Date.now(),
       updateReady: this.deps.updates.ready(),
-      setupComplete: prefs.get().setupCompleted,
+      setupComplete: !boot.remote && prefs.get().setupCompleted,
     });
   }
 
@@ -200,7 +202,7 @@ export class Presence {
               label: "Check for Updates…",
               click: () => {
                 this.deps.updates.check();
-                this.navigate("settings");
+                this.navigate("settings-about");
               },
             },
             { type: "separator" },

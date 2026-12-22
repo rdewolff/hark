@@ -64,7 +64,12 @@ export class CallTracker {
 
   /** The page's report (`call.report`). */
   report(state: { phase: string; muted: boolean }): void {
-    this.page = { ...state, at: this.now() };
+    const now = this.now();
+    if (!this.gateway) {
+      if (state.phase === "idle" || state.phase === "closed") this.since = 0;
+      else if (!this.inCall) this.since = now;
+    }
+    this.page = { ...state, at: now };
     this.emit();
   }
 
