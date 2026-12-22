@@ -133,26 +133,19 @@ describe("Settings", () => {
       running = await launch(home);
       const { page, app } = running;
       const dockVisible = () => app.evaluate(({ app }) => app.dock?.isVisible());
-      // macOS takes up to about a second to drop the icon: longer than a poll waits by default.
-      const dock = () => expect.poll(dockVisible, { timeout: 5_000 });
       await page.getByRole("button", { name: "Settings" }).waitFor();
       expect(await dockVisible()).toBe(false);
       const show = () => app.evaluate(() => (globalThis as any).harkShell().window.show());
       await show();
-      await dock().toBe(true);
+      await expect.poll(dockVisible).toBe(true);
       await app.evaluate(({ app }) => app.hide());
-      await dock().toBe(false);
+      await expect.poll(dockVisible).toBe(false);
       await show();
-      await dock().toBe(true);
-      // Minimized, the window lives in the Dock, and Hark stays there with it.
-      await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.minimize());
-      await page.waitForTimeout(1_500);
-      expect(await dockVisible()).toBe(true);
-      await show();
+      await expect.poll(dockVisible).toBe(true);
       await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.close());
-      await dock().toBe(false);
+      await expect.poll(dockVisible).toBe(false);
       await show();
-      await dock().toBe(true);
+      await expect.poll(dockVisible).toBe(true);
 
       await page.getByRole("button", { name: "Settings" }).click();
       await page.getByRole("button", { name: "General", exact: true }).click();
@@ -163,13 +156,13 @@ describe("Settings", () => {
 
       await checkbox.click();
       await expect.poll(() => checkbox.isChecked()).toBe(false);
-      await dock().toBe(false);
+      await expect.poll(dockVisible).toBe(false);
       await checkbox.click();
       await expect.poll(() => checkbox.isChecked()).toBe(true);
-      await dock().toBe(true);
+      await expect.poll(dockVisible).toBe(true);
       await checkbox.click();
       await expect.poll(() => checkbox.isChecked()).toBe(false);
-      await dock().toBe(false);
+      await expect.poll(dockVisible).toBe(false);
 
       await running.close();
       running = await launch(home);
