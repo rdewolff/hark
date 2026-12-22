@@ -6,16 +6,19 @@ import { useTheme } from "../theme";
 
 /**
  * The ring from the web app, built from native views: scale and opacity run on the native driver,
- * fed with smoothed levels 20 times a second. A turning arc means T3 Code is working.
+ * fed with smoothed levels 20 times a second. A turning arc means T3 Code is working. Inside a
+ * thread it is smaller and held by a second ring.
  */
 export function Orb({
   phase,
   levels,
   size = 200,
+  inside = false,
 }: {
   phase: CallPhase | "idle";
   levels: () => { mic: number; voice: number };
   size?: number;
+  inside?: boolean;
 }) {
   const theme = useTheme();
   const active = phase !== "idle" && phase !== "closed";
@@ -23,6 +26,8 @@ export function Orb({
   const glow = useRef(new Animated.Value(0)).current;
   const dot = useRef(new Animated.Value(1)).current;
   const spin = useRef(new Animated.Value(0)).current;
+  /** How far the orb is into a thread, 0 to 1. */
+  const depth = useRef(new Animated.Value(inside ? 1 : 0)).current;
   const [speaker, setSpeaker] = useState<"user" | "voice">("voice");
   const [reduced, setReduced] = useState(false);
   const [bar, setBar] = useState(0);
@@ -61,6 +66,18 @@ export function Orb({
     return () => clearInterval(timer);
   }, [active, reduced, levels, scale, glow, dot]);
 
+  useEffect(() => {
+    const toValue = inside ? 1 : 0;
+    if (reduced) depth.setValue(toValue);
+    else
+      Animated.timing(depth, {
+        toValue,
+        duration: 260,
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: true,
+      }).start();
+  }, [inside, reduced, depth]);
+
   const working = phase === "working" || phase === "connecting";
   useEffect(() => {
     if (!working || reduced) return;
@@ -87,6 +104,8 @@ export function Orb({
   const halo = 168 * unit;
   const arc = 154 * unit;
   const center = 18 * unit;
+  const outer = 180 * unit;
+  const shrink = depth.interpolate({ inputRange: [0, 1], outputRange: [1, 0.78] });
   const rotate = spin.interpolate({ inputRange: [0, 1], outputRange: ["0deg", "360deg"] });
 
   return (
@@ -107,12 +126,23 @@ export function Orb({
         <Animated.View
           style={{
             position: "absolute",
+            width: outer,
+            height: outer,
+            borderRadius: outer / 2,
+            borderWidth: 1.5,
+            borderColor: theme.orbIdle,
+            opacity: depth,
+          }}
+        />
+        <Animated.View
+          style={{
+            position: "absolute",
             width: halo,
             height: halo,
             borderRadius: halo / 2,
             backgroundColor: color,
             opacity: glow,
-            transform: [{ scale }],
+            transform: [{ scale }, { scale: shrink }],
           }}
         />
         <Animated.View
@@ -124,7 +154,7 @@ export function Orb({
             borderWidth: active ? 4 : 2,
             borderColor: color,
             opacity: phase === "standby" ? 0.6 : 1,
-            transform: [{ scale }],
+            transform: [{ scale }, { scale: shrink }],
           }}
         />
         {working && !reduced && (
@@ -137,7 +167,7 @@ export function Orb({
               borderWidth: 2,
               borderColor: "transparent",
               borderTopColor: theme.primary,
-              transform: [{ rotate }],
+              transform: [{ rotate }, { scale: shrink }],
             }}
           />
         )}
@@ -147,7 +177,7 @@ export function Orb({
             height: center,
             borderRadius: center / 2,
             backgroundColor: color,
-            transform: [{ scale: dot }],
+            transform: [{ scale: dot }, { scale: shrink }],
           }}
         />
       </View>

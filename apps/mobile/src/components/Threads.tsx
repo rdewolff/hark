@@ -1,10 +1,10 @@
 import { relativeTime, STATUS_LABEL, type ThreadCard } from "@hark/core";
-import { IconArrowUpRight } from "@tabler/icons-react-native";
+import { IconArrowRight, IconArrowUpRight } from "@tabler/icons-react-native";
 import { useEffect, useState } from "react";
 import { Linking, Pressable, View } from "react-native";
 
 import { statusColor, useTheme } from "../theme";
-import { T } from "./ui";
+import { Button, T } from "./ui";
 
 export function StatusDot({ status }: { status: ThreadCard["status"] }) {
   const theme = useTheme();
@@ -20,7 +20,17 @@ export function StatusDot({ status }: { status: ThreadCard["status"] }) {
   );
 }
 
-export function Threads({ threads }: { threads: ThreadCard[] }) {
+export function Threads({
+  threads,
+  onEnter,
+  entering,
+}: {
+  threads: ThreadCard[];
+  /** Takes the call into a thread; without it (no call, or an older gateway) rows only link. */
+  onEnter?: ((threadId: string) => void) | undefined;
+  /** The thread being entered. */
+  entering?: string | null | undefined;
+}) {
   const theme = useTheme();
   const [now, setNow] = useState(Date.now());
   useEffect(() => {
@@ -65,42 +75,73 @@ export function Threads({ threads }: { threads: ThreadCard[] }) {
           }}
         >
           {threads.map((thread, index) => (
-            <Pressable
+            // The button is next to the link, not in it: VoiceOver reads a link as one element.
+            <View
               key={thread.threadId}
-              disabled={!thread.link}
-              onPress={() => thread.link && void Linking.openURL(thread.link)}
-              accessibilityRole={thread.link ? "link" : "text"}
-              accessibilityLabel={`${thread.title}, ${STATUS_LABEL[thread.status]}${thread.project ? `, in ${thread.project}` : ""}`}
-              style={({ pressed }) => ({
+              style={{
                 flexDirection: "row",
                 alignItems: "center",
-                gap: 12,
-                paddingHorizontal: 14,
-                paddingVertical: 11,
                 borderTopWidth: index === 0 ? 0 : 1,
                 borderTopColor: theme.border,
-                backgroundColor: pressed ? theme.groupedCard : "transparent",
-              })}
+              }}
             >
-              <StatusDot status={thread.status} />
-              <View style={{ flex: 1, minWidth: 0 }}>
-                <T weight="medium" size={15} numberOfLines={1}>
-                  {thread.title}
-                </T>
-                <T tone="muted" size={12} numberOfLines={1}>
-                  {thread.project ? `${thread.project} · ` : ""}
-                  {relativeTime(thread.updatedAt, now)}
-                </T>
-              </View>
-              <T
-                weight="medium"
-                size={12}
-                style={{ color: statusColor(thread.status, theme.dark) }}
+              <Pressable
+                disabled={!thread.link}
+                onPress={() => thread.link && void Linking.openURL(thread.link)}
+                accessibilityRole={thread.link ? "link" : "text"}
+                accessibilityLabel={`${thread.title}, ${STATUS_LABEL[thread.status]}${thread.project ? `, in ${thread.project}` : ""}`}
+                style={({ pressed }) => ({
+                  flex: 1,
+                  minWidth: 0,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 12,
+                  paddingHorizontal: 14,
+                  paddingVertical: 11,
+                  backgroundColor: pressed ? theme.groupedCard : "transparent",
+                })}
               >
-                {STATUS_LABEL[thread.status]}
-              </T>
-              {thread.link && <IconArrowUpRight size={14} color={theme.muted} />}
-            </Pressable>
+                <StatusDot status={thread.status} />
+                <View style={{ flex: 1, minWidth: 0 }}>
+                  <T weight="medium" size={15} numberOfLines={1}>
+                    {thread.title}
+                  </T>
+                  <T tone="muted" size={12} numberOfLines={1}>
+                    {thread.project ? `${thread.project} · ` : ""}
+                    {/* Next to the button there is room for one or the other. */}
+                    {onEnter ? STATUS_LABEL[thread.status] : relativeTime(thread.updatedAt, now)}
+                  </T>
+                </View>
+                {!onEnter && (
+                  <T
+                    weight="medium"
+                    size={12}
+                    style={{ color: statusColor(thread.status, theme.dark) }}
+                  >
+                    {STATUS_LABEL[thread.status]}
+                  </T>
+                )}
+                {thread.link && <IconArrowUpRight size={14} color={theme.muted} />}
+              </Pressable>
+              {onEnter && (
+                <Button
+                  variant="outline"
+                  size={38}
+                  style={{ paddingHorizontal: 12, gap: 4, marginRight: 10 }}
+                  hitSlop={6}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Enter ${thread.title}`}
+                  accessibilityHint="The call goes on with this thread only."
+                  disabled={entering !== undefined}
+                  onPress={() => onEnter(thread.threadId)}
+                >
+                  <T weight="medium" size={14}>
+                    {entering === thread.threadId ? "Entering…" : "Enter"}
+                  </T>
+                  <IconArrowRight size={14} color={theme.foreground} />
+                </Button>
+              )}
+            </View>
           ))}
         </View>
       )}

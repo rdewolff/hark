@@ -21,6 +21,7 @@ import { CallBar } from "./components/CallBar";
 import { Logo } from "./components/Logo";
 import { Notices, Rich } from "./components/Notices";
 import { Orb } from "./components/Orb";
+import { ThreadBar, ThreadMessage } from "./components/ThreadFocus";
 import { Threads } from "./components/Threads";
 import { Button, T } from "./components/ui";
 import { nativeRtc } from "./rtc";
@@ -82,6 +83,8 @@ export function HomeScreen({
   });
   // The CarPlay screen shows this call, and opening Hark there starts one.
   useCarPlay(gateway, call);
+  /** The thread this phone's call is inside. */
+  const focus = (call.inCall && gateway.focus) || null;
   const connected = gateway.connection === "connected";
   const signedIn = gateway.snapshot?.environment.signedIn ?? false;
   const host = gateway.snapshot?.environment.origin
@@ -104,14 +107,31 @@ export function HomeScreen({
       : call.phase === "working" && gateway.toolActivity
         ? toolLabel(gateway.toolActivity)
         : PHASE_LABEL[call.phase];
+  const listening = call.phase === "listening" || call.phase === "standby";
+  /** Whom the call is with, once there is a choice. */
+  const scope =
+    !listening || gateway.focus === undefined
+      ? ""
+      : focus
+        ? " · this thread only"
+        : " · all threads";
+
+  /** On its side, the phone has less room for the voice column once the thread bar shows. */
+  const tight = landscape && focus !== null;
 
   const notices = <Notices notices={gateway.notices} onDismiss={gateway.dismiss} />;
   const voice = (
     <View style={{ alignItems: "center", gap: landscape ? 8 : 12 }}>
-      <Orb phase={call.phase} levels={call.levels} size={landscape ? 128 : 200} />
+      <Orb
+        phase={call.phase}
+        levels={call.levels}
+        size={tight ? 92 : landscape ? 128 : 200}
+        inside={focus !== null}
+      />
       {phaseText && (
         <T tone="muted" size={14} accessibilityLiveRegion="polite">
           {phaseText}
+          {scope}
           {call.muted ? " · Muted" : ""}
         </T>
       )}
@@ -123,7 +143,7 @@ export function HomeScreen({
                 key={index}
                 size={16}
                 tone={caption.role === "user" ? "muted" : "foreground"}
-                numberOfLines={3}
+                numberOfLines={tight ? 2 : 3}
                 style={{ textAlign: "center" }}
               >
                 {caption.text}
@@ -184,7 +204,22 @@ export function HomeScreen({
         </View>
       )}
 
-      <Threads threads={gateway.threads} />
+      {focus ? (
+        <ThreadMessage focus={focus} waiting={gateway.inbox.length} />
+      ) : (
+        <Threads
+          threads={gateway.threads}
+          onEnter={
+            call.inCall && call.phase !== "connecting" && gateway.focus !== undefined
+              ? (threadId) => {
+                  void Haptics.selectionAsync();
+                  void call.enterThread(threadId);
+                }
+              : undefined
+          }
+          entering={call.movingTo}
+        />
+      )}
 
       {gateway.snapshot && (
         <T tone="muted" size={12} style={{ paddingHorizontal: 4 }}>
@@ -260,6 +295,17 @@ export function HomeScreen({
         </View>
       </View>
 
+      {focus && (
+        <ThreadBar
+          focus={focus}
+          leaving={call.movingTo !== undefined}
+          onLeave={() => {
+            void Haptics.selectionAsync();
+            void call.leaveThread();
+          }}
+        />
+      )}
+
       <KeyboardAvoidingView
         style={{ flex: 1 }}
         behavior={Platform.OS === "ios" ? "padding" : undefined}
@@ -297,6 +343,7 @@ export function HomeScreen({
             <CallBar
               muted={call.muted}
               ending={call.ending}
+              inside={focus !== null}
               onMute={call.toggleMute}
               onHangUp={() => void call.hangUp()}
               onSend={(text) => void call.sendText(text)}

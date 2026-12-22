@@ -4,14 +4,14 @@ const config: ExpoConfig = {
   name: "Hark",
   slug: "hark",
   scheme: "hark",
-  version: "1.0",
+  version: "1.1",
   orientation: "portrait",
   icon: "./assets/icon.png",
   userInterfaceStyle: "automatic",
   ios: {
     bundleIdentifier: "dev.hark.voice",
     // Raise for every TestFlight upload. The widget extension and the watch app take the same number.
-    buildNumber: "9",
+    buildNumber: "10",
     // Signing needs a team; the widget target takes it from here. Not kept in the repository.
     appleTeamId: process.env.APPLE_TEAM_ID,
     supportsTablet: true,

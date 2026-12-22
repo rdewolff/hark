@@ -10,6 +10,8 @@ const LIGHT = {
   muted: "#6f6f79",
   border: "#e4e4e7",
   separator: "rgba(228, 228, 231, 0.55)",
+  /** The bar shown while the call is inside a thread: the primary color at 12%. */
+  inside: "#e1e7f8",
   primary: "#1b4ed8",
   primaryForeground: "#ffffff",
   input: "#ffffff",
@@ -33,6 +35,7 @@ const DARK: typeof LIGHT = {
   muted: "#838383",
   border: "#191919",
   separator: "rgba(25, 25, 25, 0.55)",
+  inside: "#0f1626",
   primary: "#346bf1",
   primaryForeground: "#ffffff",
   input: "#111111",

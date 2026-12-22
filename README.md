@@ -28,7 +28,7 @@ Ask “Which threads need my input?” Hark checks your T3 Code workspace and re
 
 ## What's new in the beta
 
-**December 22, 2026 · Desktop and gateway 0.3.0**
+**December 22, 2026 · Desktop and gateway 0.3.0 · iOS 1.1**
 
 - **Talk with one thread.** Say “Open the login thread”, or press **Enter** next to it, and the call is with that thread alone until you leave. See [Talk with one thread](#talk-with-one-thread).
 
@@ -40,7 +40,7 @@ Ask “Which threads need my input?” Hark checks your T3 Code workspace and re
 - **Use a second Mac.** [Connect to an existing gateway](#use-another-mac-as-the-gateway) with a separate pairing code. Your OpenAI key and T3 Code sign-in stay on the host.
 
 > [!NOTE]
-> The iOS beta is available to invited internal testers through TestFlight. These notes describe the installed beta builds. A source checkout may be older. If the mobile prompt editor asks for an update, update the gateway on the host computer too.
+> Hark for iPhone is on the App Store. A new version can take a few days to appear there. If the app asks for an update of the host computer, update the gateway too.
 
 Hark is an independent project. It is not affiliated with or endorsed by T3 Tools, and "T3 Code" is their trademark.
 
@@ -247,7 +247,7 @@ During a call, press **Enter** next to a thread, or say “Open the login thread
 - You hear that thread's answers and questions. Updates from other threads wait, and Hark tells you about them when you leave.
 - “That's all” or “We're done” leaves the thread, as do **All threads** and `Esc`. The call goes on. “Hang up” ends the call from anywhere.
 
-A sub-agent's thread, or one on another machine, can't be entered. On the iPhone you can go in and out by voice; the buttons are in the web and desktop apps for now.
+A sub-agent's thread, or one on another machine, can't be entered. The buttons need version 1.1 of the iPhone app and 0.3.0 on the host computer.
 
 ### Personalize Hark
 
