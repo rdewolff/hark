@@ -134,8 +134,8 @@ interface PendingResponse {
   /** The thread the call was inside when the request began: its calls act there, even if the call
    * has moved on since. */
   threadId: string | null;
-  /** This response itself took the call elsewhere: what is left of the request goes on there. */
-  moved: boolean;
+  /** Where the rest of the request goes on: the same, unless this response itself moved the call. */
+  next: string | null;
   calls: Array<{ callId: string; output: Promise<string> }>;
 }
 
@@ -431,12 +431,8 @@ export class CallSession {
     let at = this.asked.findIndex((asked) => asked.eventId === askedBy);
     if (at < 0) at = this.asked.findIndex((asked) => asked.delegationId === delegationId);
     const asked = at < 0 ? undefined : this.asked.splice(at, 1)[0];
-    const record: PendingResponse = {
-      responseId,
-      threadId: asked ? asked.threadId : this.threadId,
-      moved: false,
-      calls: [],
-    };
+    const threadId = asked ? asked.threadId : this.threadId;
+    const record: PendingResponse = { responseId, threadId, next: threadId, calls: [] };
     this.pending.set(delegationId, record);
     return record;
   }
@@ -456,14 +452,20 @@ export class CallSession {
         const record = this.pending.get(delegationId) ?? this.begin(delegationId, null, askedBy);
         if (record.calls.some((call) => call.callId === item.call_id)) return;
         log.debug(`call ${this.callId}: ${item.name}(${truncate(item.arguments ?? "", 200)})`);
-        if (item.name === ENTER_THREAD || item.name === LEAVE_THREAD) record.moved = true;
+        const { name } = item;
+        const run = this.runner.run(
+          { callId: item.call_id, name, arguments: item.arguments ?? "{}" },
+          record.threadId,
+          this.threadId,
+        );
         record.calls.push({
           callId: item.call_id,
-          output: this.runner.run(
-            { callId: item.call_id, name: item.name, arguments: item.arguments ?? "{}" },
-            record.threadId,
-            this.threadId,
-          ),
+          output: run.then((output) => {
+            // Read as the move ends: the user may move again before the other calls are done.
+            if (name === ENTER_THREAD) record.next = this.threadId;
+            if (name === LEAVE_THREAD) record.next = null;
+            return output;
+          }),
         });
         return;
       }
@@ -498,7 +500,7 @@ export class CallSession {
       });
     }
     if (!resume) return;
-    this.askResponse("cont", delegationId, record.moved ? this.threadId : record.threadId);
+    this.askResponse("cont", delegationId, record.next);
   }
 
   private askResponse(prefix: string, delegationId: string | null, threadId: string | null): void {

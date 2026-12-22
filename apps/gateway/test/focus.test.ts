@@ -383,6 +383,77 @@ describe("a call inside a thread", () => {
       expect(sent()[0]!.args.threadId).toBe("t1");
     });
 
+    it("may be about any thread once the user is back among them all", async () => {
+      await gateway.focusCall(callId, "t1");
+      respond("d1", "t3_pending_request", { action: "list" });
+      await step(1);
+      await gateway.focusCall(callId, null);
+      respond("d1", "t3_thread_search", { query: "dark mode" });
+      await waitFor(() => outputs().length === 2);
+      expect(outputs()[1].error).toBeUndefined();
+      await step(2);
+      respond("d1", "t3_thread_send", { threadId: "t2", message: "Use the new palette" });
+      await waitFor(() => sent().length === 1);
+      expect(sent()[0]!.args.threadId).toBe("t2");
+    });
+
+    it("does not take the user out of the thread they went to next", async () => {
+      await gateway.focusCall(callId, "t1");
+      begin("d1");
+      openai.emit({ type: "session.usage.updated", event_id: "u1", usage: { seconds: 7 } });
+      await sleep(20);
+      await gateway.focusCall(callId, null);
+      await gateway.focusCall(callId, "t2");
+      call("d1", "hark_leave_thread");
+      await waitFor(() => outputs().length === 1);
+      expect(focus()).toMatchObject({ threadId: "t2" });
+    });
+
+    it("goes on in the thread it entered, even if the user has moved again", async () => {
+      let answer = () => {};
+      t3.handlers.t3_thread_search = async () => {
+        await new Promise<void>((resolve) => (answer = resolve));
+        return textResult({ threads: [] });
+      };
+      begin("d1");
+      for (const [name, args] of [
+        ["hark_enter_thread", { threadId: "t1" }],
+        ["t3_thread_search", { query: "login" }],
+      ] as const)
+        openai.emit({
+          type: "response.event",
+          event_id: `e${++n}`,
+          delegation_id: "d1",
+          event: {
+            type: "response.output_item.done",
+            item: {
+              type: "function_call",
+              call_id: `c${++n}`,
+              name,
+              arguments: JSON.stringify(args),
+            },
+          },
+        });
+      openai.emit({
+        type: "response.event",
+        event_id: `e${++n}`,
+        delegation_id: "d1",
+        event: { type: "response.completed" },
+      });
+      await waitFor(() => focus()?.threadId === "t1");
+      await waitFor(() =>
+        events.some(
+          (e) => e.type === "tool" && e.name === "hark_enter_thread" && e.state === "done",
+        ),
+      );
+      await gateway.focusCall(callId, "t2");
+      answer();
+      await step(1);
+      respond("d1", "t3_thread_send", { message: "Add a test" });
+      await waitFor(() => sent().length === 1);
+      expect(sent()[0]!.args.threadId).toBe("t1");
+    });
+
     it("keeps a typed message in the thread it was typed in", async () => {
       await gateway.focusCall(callId, "t1");
       gateway.sendText(callId, "Yes, do it");
@@ -428,6 +499,58 @@ describe("a call inside a thread", () => {
     expect(gateway.threads.hasRunning()).toBe(false);
     await waitFor(() => said().length === 1);
     expect(said()[0]).toContain("it is not working at the moment. Its last message: Fixed it.");
+  });
+
+  it("believes the thread's own report over the read before it", async () => {
+    threads.t1 = { title: "Fix the login bug", status: "running", last: "Looking." };
+    gateway.threads.upsert("t1", { status: "running" });
+    const read = t3.handlers.t3_thread_read!;
+    openai.autoUpdate = false;
+    const entering = gateway.focusCall(callId, "t1");
+    const move = await waitFor(() => received("session.update")[0]);
+    // It finishes meanwhile, and what it said is still being read when the call is inside.
+    threads.t1 = { title: "Fix the login bug", status: "completed", last: "Fixed it." };
+    t3.handlers.t3_thread_read = async (args) => {
+      await sleep(40);
+      return read(args);
+    };
+    const report = settle("t1");
+    openai.emit({ type: "session.updated", event_id: "up1", client_event_id: move.event_id });
+    await Promise.all([entering, report]);
+    expect(focus()).toMatchObject({ status: "completed", message: "Fixed it." });
+    expect(gateway.threads.hasRunning()).toBe(false);
+    expect(said().join(" ")).not.toContain("it is working");
+  });
+
+  it("lets the user out while T3 is slow", async () => {
+    await gateway.focusCall(callId, "t2");
+    const read = t3.handlers.t3_thread_read!;
+    let reads = 0;
+    t3.handlers.t3_thread_read = async (args) => {
+      if (++reads === 2) await sleep(4_000);
+      return read(args);
+    };
+    const start = Date.now();
+    await gateway.focusCall(callId, "t1");
+    await gateway.focusCall(callId, null);
+    expect(focus()).toBeNull();
+    expect(Date.now() - start).toBeLessThan(3_000);
+  });
+
+  it("does not keep its own words about a move as news", async () => {
+    await gateway.focusCall(callId, "t1");
+    const read = t3.handlers.t3_thread_read!;
+    t3.handlers.t3_thread_read = async (args) => {
+      if (received("session.update").length === 2) await sleep(30);
+      return read(args);
+    };
+    const entering = gateway.focusCall(callId, "t2");
+    await waitFor(() => focus()?.threadId === "t2");
+    openai.stopAttach = true;
+    openai.dropSocket();
+    await entering;
+    await waitFor(() => gateway.snapshot().call === null);
+    expect(gateway.store.state.inbox).toEqual([]);
   });
 
   it("names the thread in news the call never got to say", async () => {

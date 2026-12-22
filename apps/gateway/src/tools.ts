@@ -482,11 +482,23 @@ export class ToolRunner {
       this.deps.onEndCall();
       return "The call ends in a few seconds. Say a very short goodbye and nothing else.";
     }
+    // It asks to leave a thread the user has left for another: they stay in that one.
+    if (call.name === LEAVE_THREAD && inside !== null && now !== null && now !== inside)
+      return JSON.stringify({
+        left: true,
+        next: "The user already left that thread, and is in another one. Say nothing about it.",
+      });
     if (call.name === ENTER_THREAD || call.name === LEAVE_THREAD) return this.move(call.name, args);
     if (matchesName(this.policy.hidden, call.name)) {
       return JSON.stringify({ error: `${call.name} is not available to voice.` });
     }
-    if (inside !== null) {
+    // Back among all threads, what is left of a request from inside one may well be about others,
+    // as long as it says so.
+    const beyond =
+      inside !== null &&
+      now === null &&
+      (Boolean(args.threadId) || !THREAD_TOOLS.includes(call.name));
+    if (inside !== null && !beyond) {
       const aimed = aimAtThread(call.name, args, inside);
       if ("error" in aimed) return JSON.stringify(aimed);
       args = aimed.args;

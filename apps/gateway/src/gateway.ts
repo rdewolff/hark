@@ -154,6 +154,8 @@ export const TURN_TIMING = {
 
 /** How much of a thread's last message is said and shown when the call enters it. */
 const LAST_MESSAGE_CHARS = 600;
+/** How long entering a thread waits for its second read. */
+const REREAD_MS = 2_000;
 /** What other threads reported meanwhile, shared between them when the user leaves a thread. */
 const HELD_CHARS = 1_400;
 const SEED_TURNS = 20;
@@ -878,7 +880,8 @@ export class Gateway {
     threadId: string,
     intro: string | null,
   ): Promise<ThreadFocus | null> {
-    const { thread, message } = await this.look(threadId);
+    const known = this.threads.get(threadId);
+    const { thread, message: last } = await this.look(threadId);
     if (thread.parentThreadId)
       throw new GatewayError(
         "bad_request",
@@ -889,26 +892,32 @@ export class Gateway {
     await call.setThread(threadId);
     // From here on, what the thread reports finds the call inside, and a card to report it on.
     const wasInside = this.inside !== undefined;
+    let message = last;
     const inside = { threadId, message };
     this.inside = inside;
-    const card = this.threads.upsert(threadId, {
+    let card = this.threads.upsert(threadId, {
       ...(thread.title ? { title: thread.title } : {}),
       project,
       link: thread.link ?? null,
-      status: threadStatus(thread),
+      // What it reported since that read is newer.
+      ...(this.threads.get(threadId) === known ? { status: threadStatus(thread) } : {}),
     });
     if (!wasInside) call.instruct(ENTERED_THREAD);
-    // What it did while OpenAI switched was missed, so it is read again. Since then, its own
-    // reports are newer than this read, and already said.
-    const latest = await this.look(threadId).catch(() => null);
-    const reported = this.threads.get(threadId) !== card || inside.message !== message;
-    if (latest && !reported) {
-      inside.message = latest.message;
-      this.threads.upsert(threadId, { status: threadStatus(latest.thread) });
-    }
+    // What it did while OpenAI switched may have been missed, so it is read again, unless it
+    // reports something itself first. A slow answer still counts, but the user does not wait for it.
+    const reported = () => this.threads.get(threadId) !== card || inside.message !== message;
+    const again = this.look(threadId).then((latest) => {
+      if (reported()) return;
+      message = inside.message = latest.message;
+      card = this.threads.upsert(threadId, { status: threadStatus(latest.thread) });
+    });
+    await beforeDeadline(again, Date.now() + REREAD_MS).catch(() => undefined);
     const focus = this.focus();
-    if (intro && focus)
-      call.announce(`${intro} ${describeFocus(reported ? { ...focus, message: null } : focus)}`);
+    if (intro && focus) {
+      // Not news to keep, should the call drop; and what the thread reported is already said.
+      const said = reported() ? { ...focus, message: null } : focus;
+      call.announce(`${intro} ${describeFocus(said)}`, "");
+    }
     return focus;
   }
 
@@ -927,7 +936,7 @@ export class Gateway {
     await call.setThread(null);
     this.clearFocus();
     call.instruct(LEFT_THREAD);
-    const said = intro ? [intro] : [];
+    const said: string[] = [];
     const held = this.store.state.inbox;
     if (held.length) {
       // Each gets its share, so a long one cannot push the others out.
@@ -936,16 +945,19 @@ export class Gateway {
       for (const item of held) said.push(speakable(item.text, share));
       this.clearInbox();
     }
-    // Many do not fit in one announcement: the rest goes in the next.
-    let text = "";
+    // Many do not fit in one announcement: the rest goes in the next. Should the call drop, only the
+    // news is worth keeping.
+    let opening = intro ? `${intro} ` : "";
+    let news = "";
+    const announce = () => {
+      if (opening || news) call.announce(`${opening}${news}`.trim(), news);
+      opening = news = "";
+    };
     for (const part of said) {
-      if (text && text.length + 1 + part.length > APPEND_CHARS) {
-        call.announce(text);
-        text = "";
-      }
-      text += text ? ` ${part}` : part;
+      if (opening.length + news.length + 1 + part.length > APPEND_CHARS) announce();
+      news += news ? ` ${part}` : part;
     }
-    if (text) call.announce(text);
+    announce();
     return null;
   }
 
